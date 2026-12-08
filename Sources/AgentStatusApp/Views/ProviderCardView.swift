@@ -37,12 +37,10 @@ struct ProviderCardView: View {
             }
 
             if isExpanded {
+                // Opacity only: the MenuBarExtra window snaps to its new height, so a vertical
+                // move here slides content against a frame that has already jumped (reads as chop).
                 expandedDetailsSection
-                    .transition(
-                        reduceMotion
-                            ? .opacity
-                            : .opacity.combined(with: .move(edge: .top))
-                    )
+                    .transition(.opacity)
             }
         }
         .padding(DesignTokens.cardPadding)
@@ -140,7 +138,7 @@ struct ProviderCardView: View {
                 mode: percentageMode,
                 includeSuffix: true
             )
-            let isLimitReached = snapshot.primaryWindow?.isLimitReached ?? false
+            let isLimitReached = snapshot.isAnyLimitReached
             Text(formatted)
                 .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
                 .foregroundStyle(DesignTokens.headlinePercentColor(
@@ -209,7 +207,8 @@ struct ProviderCardView: View {
 
     private var quotaMetersBody: some View {
         VStack(alignment: .leading, spacing: 7) {
-            if let primary = snapshot.primaryWindow {
+            // A lone window (e.g. Claude with no 5h bucket) gets the main styling, not the dimmed secondary one.
+            if let primary = snapshot.primaryWindow ?? snapshot.secondaryWindow {
                 let primaryForecast = primary.weeklyRunwayForecast(now: now)
                 VStack(alignment: .leading, spacing: 3.5) {
                     UsageProgressBar(
@@ -244,7 +243,7 @@ struct ProviderCardView: View {
                 }
             }
 
-            if let secondary = snapshot.secondaryWindow {
+            if snapshot.primaryWindow != nil, let secondary = snapshot.secondaryWindow {
                 let secondaryForecast = secondary.weeklyRunwayForecast(now: now)
                 VStack(alignment: .leading, spacing: 3) {
                     UsageProgressBar(

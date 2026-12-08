@@ -107,26 +107,25 @@ struct SkeletonBar: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isSnapshotRendering) private var isSnapshotRendering
-    @State private var pulse = false
 
     init(widthRatio: CGFloat = 1.0, height: CGFloat = 6) {
         self.widthRatio = widthRatio
         self.height = height
     }
 
+    // Pulse is computed per frame instead of `withAnimation(.repeatForever)` on appear:
+    // that transaction also captured the popover's first layout pass and replayed it
+    // forever, making the whole MenuBarExtra panel wobble while cards were loading.
     var body: some View {
-        GeometryReader { proxy in
-            Capsule(style: .continuous)
-                .fill(baseColor.opacity(pulse ? 0.14 : 0.07))
-                .frame(width: max(12, proxy.size.width * widthRatio), height: height)
-        }
-        .frame(height: height)
-        .onAppear {
-            guard !reduceMotion, !isSnapshotRendering else { return }
-            withAnimation(.easeInOut(duration: 1.05).repeatForever(autoreverses: true)) {
-                pulse = true
+        TimelineView(.animation(paused: reduceMotion || isSnapshotRendering)) { context in
+            let phase = (sin(context.date.timeIntervalSinceReferenceDate * .pi / 1.05) + 1) / 2
+            GeometryReader { proxy in
+                Capsule(style: .continuous)
+                    .fill(baseColor.opacity(0.07 + 0.07 * phase))
+                    .frame(width: max(12, proxy.size.width * widthRatio), height: height)
             }
         }
+        .frame(height: height)
         .accessibilityHidden(true)
     }
 

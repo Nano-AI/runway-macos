@@ -435,7 +435,6 @@ struct RefreshSymbolView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isSnapshotRendering) private var isSnapshotRendering
-    @State private var fallbackAngle: Double = 0
 
     var body: some View {
         if #available(macOS 15.0, *) {
@@ -448,24 +447,14 @@ struct RefreshSymbolView: View {
                 )
                 .symbolEffectsRemoved(reduceMotion)
         } else {
-            Image(systemName: "arrow.clockwise")
-                .font(.system(size: size, weight: .medium))
-                .rotationEffect(.degrees(fallbackAngle))
-                .onChange(of: isRefreshing, initial: true) { _, refreshing in
-                    guard !reduceMotion, !isSnapshotRendering else {
-                        fallbackAngle = 0
-                        return
-                    }
-                    if refreshing {
-                        withAnimation(.linear(duration: 0.9).repeatForever(autoreverses: false)) {
-                            fallbackAngle = 360
-                        }
-                    } else {
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            fallbackAngle = 0
-                        }
-                    }
-                }
+            // Per-frame angle, not `withAnimation(.repeatForever)`, which also loops any layout change in that transaction.
+            let spinning = isRefreshing && !reduceMotion && !isSnapshotRendering
+            TimelineView(.animation(paused: !spinning)) { context in
+                let angle = spinning ? context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 0.9) / 0.9 * 360 : 0
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: size, weight: .medium))
+                    .rotationEffect(.degrees(angle))
+            }
         }
     }
 }
