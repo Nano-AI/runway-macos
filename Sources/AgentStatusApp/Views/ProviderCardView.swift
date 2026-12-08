@@ -1,0 +1,592 @@
+import AgentStatusCore
+import SwiftUI
+
+struct ProviderCardView: View {
+    let snapshot: ProviderUsageSnapshot
+    let percentageMode: PercentageDisplayMode
+    let activeAgentCount: Int
+    let isExpanded: Bool
+    let isRefreshing: Bool
+    let now: Date
+    let onToggleExpand: () -> Void
+    let onRefresh: () -> Void
+    let onCopySummary: () -> Void
+    let onOpenDashboard: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    @State private var isHovered = false
+    @State private var didCopy = false
+    @State private var copyResetTask: Task<Void, Never>?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            headerButton
+
+            if snapshot.status.isLoading && !snapshot.hasUsableContent {
+                coldLoadingBody
+            } else if snapshot.hasQuotaData {
+                quotaMetersBody
+            } else if let stats = snapshot.localStats {
+                localOnlyBody(stats: stats)
+            } else {
+                emptyOrErrorBody
+            }
+
+            if isExpanded {
+                expandedDetailsSection
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .opacity.combined(with: .move(edge: .top))
+                    )
+            }
+        }
+        .padding(DesignTokens.cardPadding)
+        .background {
+            RoundedRectangle(cornerRadius: DesignTokens.cardCornerRadius, style: .continuous)
+                .fill(DesignTokens.cardFill(
+                    colorScheme: colorScheme,
+                    reduceTransparency: reduceTransparency,
+                    isHovered: isHovered
+                ))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: DesignTokens.cardCornerRadius, style: .continuous)
+                .strokeBorder(
+                    DesignTokens.cardBorderColor(
+                        colorScheme: colorScheme,
+                        contrast: contrast,
+                        isHovered: isHovered
+                    ),
+                    lineWidth: DesignTokens.cardBorderWidth(contrast: contrast)
+                )
+        }
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .contextMenu {
+            Button(isExpanded ? "Collapse Details" : "Expand Details") {
+                onToggleExpand()
+            }
+            Divider()
+            Button("Refresh \(snapshot.provider.displayName)") {
+                onRefresh()
+            }
+            Button("Copy Summary") {
+                triggerCopy()
+            }
+            Button("Open Usage Page") {
+                onOpenDashboard()
+            }
+        }
+        .onDisappear {
+            copyResetTask?.cancel()
+        }
+    }
+
+    // MARK: - Header Row
+
+    private var headerButton: some View {
+        Button(action: onToggleExpand) {
+            HStack(spacing: 8) {
+                ProviderIconBadge(provider: snapshot.provider, size: 24)
+
+                HStack(spacing: 5) {
+                    Text(snapshot.provider.displayName)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    if let plan = snapshot.planName, !plan.isEmpty {
+                        PlanPill(title: plan)
+                    } else if snapshot.source == .localLogs {
+                        PlanPill(title: "Local")
+                    }
+
+                    if activeAgentCount > 0 {
+                        ActiveCountPill(count: activeAgentCount)
+                    }
+                }
+
+                Spacer(minLength: 6)
+
+                headlineStatusView
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    .animation(
+                        DesignTokens.animation(DesignTokens.layoutSpring, reduceMotion: reduceMotion),
+                        value: isExpanded
+                    )
+            }
+            .contentShape(.rect)
+        }
+        .buttonStyle(CardHeaderButtonStyle())
+        .accessibilityLabel(headerAccessibilityLabel)
+        .accessibilityHint(isExpanded ? "Collapse usage details" : "Expand usage details")
+    }
+
+    @ViewBuilder
+    private var headlineStatusView: some View {
+        if let used = snapshot.headlineUsedPercent {
+            let formatted = UsageFormatters.formatPercent(
+                usedPercent: used,
+                mode: percentageMode,
+                includeSuffix: true
+            )
+            let isLimitReached = snapshot.primaryWindow?.isLimitReached ?? false
+            Text(formatted)
+                .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                .foregroundStyle(DesignTokens.headlinePercentColor(
+                    usedPercent: used,
+                    isLimitReached: isLimitReached,
+                    colorScheme: colorScheme
+                ))
+                .contentTransition(.numericText())
+                .animation(
+                    DesignTokens.animation(DesignTokens.numericSpring, reduceMotion: reduceMotion),
+                    value: formatted
+                )
+        } else if snapshot.status.isLoading {
+            Text("Checking…")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+        } else if snapshot.status.isUnauthenticated {
+            Text("Sign in")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.orange)
+        } else if let stats = snapshot.localStats {
+            Text("\(UsageFormatters.formatTokenCount(stats.totalTokensToday)) today")
+                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                .foregroundStyle(.secondary)
+        } else {
+            Text("Unavailable")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var headerAccessibilityLabel: String {
+        let name = snapshot.provider.displayName
+        var parts: [String] = [name]
+        if let used = snapshot.headlineUsedPercent {
+            parts.append(UsageFormatters.formatPercent(usedPercent: used, mode: percentageMode, includeSuffix: true))
+        } else {
+            switch snapshot.status {
+            case .loading: parts.append("checking usage")
+            case .unauthenticated: parts.append("not signed in")
+            case .unavailable: parts.append("unavailable")
+            case .stale: parts.append("stale data")
+            default: break
+            }
+        }
+        if activeAgentCount > 0 {
+            parts.append("\(activeAgentCount) active")
+        }
+        return parts.joined(separator: ", ")
+    }
+
+    // MARK: - Collapsed Body Variants
+
+    private var coldLoadingBody: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            SkeletonBar(widthRatio: 1.0, height: 5)
+            HStack {
+                SkeletonBar(widthRatio: 0.34, height: 4)
+                Spacer()
+                SkeletonBar(widthRatio: 0.28, height: 4)
+            }
+            SkeletonBar(widthRatio: 0.85, height: 4)
+        }
+        .padding(.top, 2)
+    }
+
+    private var quotaMetersBody: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if let primary = snapshot.primaryWindow {
+                VStack(alignment: .leading, spacing: 4) {
+                    UsageProgressBar(
+                        usedPercent: primary.usedPercent,
+                        displayMode: percentageMode,
+                        isLimitReached: primary.isLimitReached,
+                        height: 5.5,
+                        dimmed: snapshot.status.isStale
+                    )
+
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(primary.label)
+                            .font(.system(size: 11, weight: .regular))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+
+                        Spacer(minLength: 4)
+
+                        if let reset = UsageFormatters.formatResetCountdown(to: primary.resetsAt, now: now) {
+                            Text(reset)
+                                .font(.system(size: 11, weight: .regular).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+
+            if let secondary = snapshot.secondaryWindow {
+                VStack(alignment: .leading, spacing: 3.5) {
+                    UsageProgressBar(
+                        usedPercent: secondary.usedPercent,
+                        displayMode: percentageMode,
+                        isLimitReached: secondary.isLimitReached,
+                        height: 4,
+                        dimmed: snapshot.status.isStale
+                    )
+
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text("\(secondary.label) · \(UsageFormatters.formatPercent(usedPercent: secondary.usedPercent, mode: percentageMode))")
+                            .font(.system(size: 10.5, weight: .regular).monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+
+                        Spacer(minLength: 4)
+
+                        if let reset = UsageFormatters.formatResetCountdown(to: secondary.resetsAt, now: now) {
+                            Text(reset)
+                                .font(.system(size: 10.5, weight: .regular).monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+
+            if case .stale(let reason) = snapshot.status {
+                staleInlineBanner(reason: reason)
+            }
+        }
+    }
+
+    private func staleInlineBanner(reason: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "clock.badge.exclamationmark")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.orange)
+            Text("Stale · \(UsageFormatters.formatRelativeUpdated(from: snapshot.fetchedAt, now: now))")
+                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Button("Retry", action: onRefresh)
+                .buttonStyle(SubtleActionButtonStyle())
+        }
+        .padding(.top, 2)
+        .help(reason)
+    }
+
+    private func localOnlyBody(stats: LocalUsageStats) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            localMetricsGrid(stats: stats)
+
+            HStack(spacing: 6) {
+                markdownCaption(localNoteText)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+            }
+        }
+    }
+
+    private var localNoteText: String {
+        switch snapshot.status {
+        case .unauthenticated(let hint):
+            return "\(hint) for live quota"
+        case .stale(let reason):
+            return reason
+        case .unavailable(let reason):
+            return reason
+        default:
+            return snapshot.statusMessage ?? "Showing local session logs"
+        }
+    }
+
+    private var emptyOrErrorBody: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Image(systemName: snapshot.status.isUnauthenticated ? "person.crop.circle.badge.exclamationmark" : "wifi.slash")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(snapshot.status.isUnauthenticated ? .orange : .secondary)
+
+                markdownCaption(emptyHeadlineText)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
+            HStack(spacing: 6) {
+                Button("Check Again", action: onRefresh)
+                    .buttonStyle(SubtleActionButtonStyle())
+
+                Button(action: onOpenDashboard) {
+                    HStack(spacing: 3) {
+                        Text("Usage Page")
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                }
+                .buttonStyle(SubtleActionButtonStyle())
+
+                Spacer()
+            }
+        }
+        .padding(.top, 1)
+    }
+
+    private var emptyHeadlineText: String {
+        switch snapshot.status {
+        case .unauthenticated(let hint):
+            return hint
+        case .unavailable(let reason):
+            return reason
+        case .stale(let reason):
+            return reason
+        default:
+            return snapshot.statusMessage ?? snapshot.provider.signInHint
+        }
+    }
+
+    // MARK: - Expanded Disclosure Section
+
+    private var expandedDetailsSection: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Rectangle()
+                .fill(DesignTokens.hairlineColor(colorScheme: colorScheme, contrast: contrast))
+                .frame(height: 0.5)
+
+            if !snapshot.modelBreakdowns.isEmpty {
+                modelBreakdownsSection
+            }
+
+            if let credits = snapshot.extraCredits, credits.isEnabled {
+                extraCreditsRow(credits)
+            }
+
+            if let stats = snapshot.localStats, snapshot.hasQuotaData {
+                VStack(alignment: .leading, spacing: 5) {
+                    sectionMicroLabel("LOCAL ACTIVITY")
+                    localMetricsGrid(stats: stats)
+                }
+            }
+
+            if let account = snapshot.accountIdentifier, !account.isEmpty {
+                HStack(spacing: 4) {
+                    Text("Account")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
+                    Spacer()
+                    Text(account)
+                        .font(.system(size: 10.5).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+
+            footerActionRow
+        }
+        .padding(.top, 2)
+    }
+
+    private var modelBreakdownsSection: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            sectionMicroLabel("MODEL TIERS")
+
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(snapshot.modelBreakdowns) { model in
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text(model.name)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+
+                            Spacer(minLength: 4)
+
+                            if let used = model.usedPercent {
+                                Text(UsageFormatters.formatPercent(
+                                    usedPercent: used,
+                                    mode: percentageMode
+                                ))
+                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .contentTransition(.numericText())
+                            } else if let total = model.totalTokens {
+                                Text("\(UsageFormatters.formatTokenCount(total)) tok")
+                                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        if let used = model.usedPercent {
+                            UsageProgressBar(
+                                usedPercent: used,
+                                displayMode: percentageMode,
+                                height: 3.5,
+                                dimmed: snapshot.status.isStale
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func extraCreditsRow(_ credits: ExtraCreditsInfo) -> some View {
+        HStack(spacing: 6) {
+            Text("Extra Credits")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text(formatCredits(credits))
+                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background {
+            RoundedRectangle(cornerRadius: DesignTokens.innerCornerRadius, style: .continuous)
+                .fill(DesignTokens.insetTileFill(colorScheme: colorScheme))
+        }
+    }
+
+    private func formatCredits(_ credits: ExtraCreditsInfo) -> String {
+        if credits.isUnlimited {
+            return "Unlimited"
+        }
+        let unit = credits.unitLabel ?? "USD"
+        let prefix = unit == "USD" ? "$" : ""
+        let suffix = unit == "USD" ? "" : " \(unit)"
+        if let used = credits.usedAmount, let limit = credits.limitAmount {
+            return String(format: "%@%.2f / %@%.2f%@", prefix, used, prefix, limit, suffix)
+        }
+        if let balance = credits.balanceAmount {
+            return String(format: "%@%.2f%@ left", prefix, balance, suffix)
+        }
+        if let utilization = credits.utilizationPercent {
+            return UsageFormatters.formatPercent(usedPercent: utilization, mode: percentageMode)
+        }
+        return "Enabled"
+    }
+
+    private func localMetricsGrid(stats: LocalUsageStats) -> some View {
+        HStack(spacing: 6) {
+            metricTile(
+                label: "Today",
+                value: stats.totalTokensToday > 0
+                    ? UsageFormatters.formatTokenCount(stats.totalTokensToday)
+                    : "\(stats.sessionsToday) sess"
+            )
+            metricTile(
+                label: "7 Days",
+                value: stats.totalTokensLast7Days > 0
+                    ? UsageFormatters.formatTokenCount(stats.totalTokensLast7Days)
+                    : "\(stats.sessionsLast7Days) sess"
+            )
+            metricTile(
+                label: "Active",
+                value: UsageFormatters.formatRelativeUpdated(from: stats.lastActivityAt, now: now)
+            )
+        }
+    }
+
+    private func metricTile(label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(.tertiary)
+            Text(value)
+                .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 5)
+        .background {
+            RoundedRectangle(cornerRadius: DesignTokens.innerCornerRadius, style: .continuous)
+                .fill(DesignTokens.insetTileFill(colorScheme: colorScheme))
+        }
+    }
+
+    private var footerActionRow: some View {
+        HStack(spacing: 6) {
+            DataSourceBadge(source: snapshot.source, isStale: snapshot.status.isStale)
+
+            Spacer(minLength: 4)
+
+            Button(action: triggerCopy) {
+                HStack(spacing: 3.5) {
+                    Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 10, weight: .medium))
+                        .contentTransition(.symbolEffect(.replace))
+                    Text(didCopy ? "Copied" : "Copy")
+                }
+            }
+            .buttonStyle(SubtleActionButtonStyle())
+            .accessibilityLabel("Copy \(snapshot.provider.displayName) usage summary")
+
+            Button(action: onOpenDashboard) {
+                HStack(spacing: 3) {
+                    Text("Open")
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                }
+            }
+            .buttonStyle(SubtleActionButtonStyle())
+            .accessibilityLabel("Open \(snapshot.provider.displayName) usage page")
+
+            Button(action: onRefresh) {
+                RefreshSymbolView(isRefreshing: isRefreshing, size: 10.5)
+            }
+            .buttonStyle(CompactIconButtonStyle())
+            .help("Refresh \(snapshot.provider.displayName)")
+            .accessibilityLabel("Refresh \(snapshot.provider.displayName)")
+        }
+    }
+
+    private func sectionMicroLabel(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 9.5, weight: .semibold))
+            .tracking(0.5)
+            .foregroundStyle(.tertiary)
+    }
+
+    private func markdownCaption(_ text: String) -> Text {
+        if let attributed = try? AttributedString(markdown: text) {
+            return Text(attributed)
+        }
+        return Text(text)
+    }
+
+    private func triggerCopy() {
+        onCopySummary()
+        copyResetTask?.cancel()
+        withAnimation(DesignTokens.animation(DesignTokens.numericSpring, reduceMotion: reduceMotion)) {
+            didCopy = true
+        }
+        copyResetTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(DesignTokens.animation(DesignTokens.numericSpring, reduceMotion: reduceMotion)) {
+                didCopy = false
+            }
+        }
+    }
+}
