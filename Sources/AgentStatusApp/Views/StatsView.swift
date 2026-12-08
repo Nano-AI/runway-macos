@@ -308,6 +308,7 @@ struct StatsView: View {
                                         .font(.system(size: 10, weight: .semibold).monospacedDigit())
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
+                                        .layoutPriority(1)
                                 }
 
                                 GeometryReader { proxy in
@@ -358,13 +359,16 @@ struct StatsView: View {
                                 Spacer(minLength: 2)
 
                                 Text(
-                                    project.tokens > 0
-                                        ? UsageFormatters.formatTokenCount(project.tokens, lowercaseUnit: true)
-                                        : "\(project.sessions)s"
+                                    project.sessions > 0
+                                        ? "\(project.sessions) sess"
+                                        : (project.tokens > 0
+                                            ? UsageFormatters.formatTokenCount(project.tokens, lowercaseUnit: true)
+                                            : "0 sess")
                                 )
                                 .font(.system(size: 10, weight: .semibold).monospacedDigit())
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
+                                .layoutPriority(1)
                             }
                             .help(projectTooltip(project))
                         }
