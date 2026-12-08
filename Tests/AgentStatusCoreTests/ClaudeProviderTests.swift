@@ -1586,4 +1586,131 @@ struct ClaudeProviderTests {
         #expect(stats.topProjects[1].sessions == 1) // 25 subagent files NOT counted as 25 extra sessions
         #expect(stats.topProjects[1].tokens == 6_000) // non-cached coding tokens (1000 + 25*200), NOT 2B cache reads!
     }
+
+    @Test("Populates per-day splits, modelTokens, and projectSessions for strict monotonic 7D < 30D < 180D aggregation")
+    func populatesPerDayFieldsForStrictWindowing() async {
+        let now = ClaudeTestFixtures.fixedNow // 2026-04-11T18:00:00Z
+        let fs = InMemoryFileSystem()
+        let fmt = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
+
+        // stats-cache has 3 distinct eras:
+        // - 90d ago (2026-01-11): 50B on claude-opus-5
+        // - 20d ago (2026-03-22): 15B on claude-opus-5-5
+        // - Today  (2026-04-11): 2B on claude-opus-5-5 + 1B on claude-fable-5-2 (total 3B in 7D)
+        fs.addFile(
+            relativePath: ".claude/stats-cache.json",
+            content: """
+            {
+              "totalSessions": 200,
+              "dailyActivity": [
+                { "date": "2026-01-11", "sessionCount": 20, "messageCount": 5000 },
+                { "date": "2026-03-22", "sessionCount": 10, "messageCount": 2500 },
+                { "date": "2026-04-11", "sessionCount": 4, "messageCount": 800 }
+              ],
+              "dailyModelTokens": [
+                { "date": "2026-01-11", "tokensByModel": { "claude-opus-5": 50000000000 } },
+                { "date": "2026-03-22", "tokensByModel": { "claude-opus-5-5": 15000000000 } },
+                { "date": "2026-04-11", "tokensByModel": { "claude-opus-5-5": 2000000000, "claude-fable-5-2": 1000000000 } }
+              ],
+              "modelUsage": {
+                "claude-opus-5": {
+                  "inputTokens": 500000,
+                  "outputTokens": 250000000,
+                  "cacheReadInputTokens": 48500000000,
+                  "cacheCreationInputTokens": 1250000000
+                },
+                "claude-opus-5-5": {
+                  "inputTokens": 170000,
+                  "outputTokens": 85000000,
+                  "cacheReadInputTokens": 16490000000,
+                  "cacheCreationInputTokens": 425000000
+                },
+                "claude-fable-5-2": {
+                  "inputTokens": 10000,
+                  "outputTokens": 5000000,
+                  "cacheReadInputTokens": 970000000,
+                  "cacheCreationInputTokens": 25000000
+                }
+              }
+            }
+            """,
+            modifiedAt: now
+        )
+
+        // Today JSONL session in project "active-7d" (+ nested subagent file)
+        fs.addFile(
+            relativePath: ".claude/projects/-Users-testuser-Documents-active-7d/s-today.jsonl",
+            content: """
+            {"type":"user","sessionId":"s-today","cwd":"/Users/testuser/Documents/active-7d","timestamp":"\(fmt.format(now.addingTimeInterval(-3600)))"}
+            {"type":"assistant","sessionId":"s-today","timestamp":"\(fmt.format(now.addingTimeInterval(-1800)))","message":{"id":"m7","model":"claude-opus-5-5","usage":{"input_tokens":10000,"output_tokens":5000000,"cache_read_input_tokens":970000000,"cache_creation_input_tokens":25000000}}}
+            """,
+            modifiedAt: now.addingTimeInterval(-1800)
+        )
+        fs.addFile(
+            relativePath: ".claude/projects/-Users-testuser-Documents-active-7d/s-today/subagents/sub1.jsonl",
+            content: """
+            {"type":"assistant","sessionId":"sub1","cwd":"/Users/testuser/Documents/active-7d","timestamp":"\(fmt.format(now.addingTimeInterval(-1200)))","message":{"id":"ms1","model":"claude-fable-5-2","usage":{"input_tokens":1000,"output_tokens":500000,"cache_read_input_tokens":100000000,"cache_creation_input_tokens":2000000}}}
+            """,
+            modifiedAt: now.addingTimeInterval(-1200)
+        )
+
+        // 20d-ago JSONL session in project "older-30d" (outside 7D, inside 30D)
+        let t20d = now.addingTimeInterval(-20 * 86_400)
+        fs.addFile(
+            relativePath: ".claude/projects/-Users-testuser-Documents-older-30d/s-20d.jsonl",
+            content: """
+            {"type":"user","sessionId":"s-20d","cwd":"/Users/testuser/Documents/older-30d","timestamp":"\(fmt.format(t20d))"}
+            {"type":"assistant","sessionId":"s-20d","timestamp":"\(fmt.format(t20d))","message":{"id":"m20","model":"claude-opus-5-5","usage":{"input_tokens":20000,"output_tokens":10000000,"cache_read_input_tokens":1900000000,"cache_creation_input_tokens":50000000}}}
+            """,
+            modifiedAt: t20d
+        )
+
+        let provider = ClaudeProvider(
+            httpClient: MockHTTPClient(responses: []),
+            keychain: MockKeychainReader(outcomes: [.data(nil)]),
+            fileSystem: fs,
+            homeDirectory: fs.homeDirectory
+        )
+
+        let snap = await provider.fetchSnapshot(now: now)
+        let local = try! #require(snap.localStats)
+
+        // Verify per-day fields populated cleanly on dailyActivity points
+        let todayPoint = try! #require(local.dailyActivity.first(where: { $0.id == "2026-04-11" }))
+        #expect(todayPoint.cacheReadTokens > 2_000_000_000)
+        #expect(todayPoint.cacheWriteTokens > 50_000_000)
+        #expect(todayPoint.modelTokens["Claude Opus 5.5"] == 2_000_000_000)
+        #expect(todayPoint.modelTokens["Claude Fable 5.2"] == 1_000_000_000)
+        #expect(todayPoint.projectSessions["/Users/testuser/Documents/active-7d"] == 1)
+
+        let day20Point = try! #require(local.dailyActivity.first(where: { $0.id == "2026-03-22" }))
+        #expect(day20Point.modelTokens["Claude Opus 5.5"] == 15_000_000_000)
+        #expect(day20Point.projectSessions["/Users/testuser/Documents/older-30d"] == 1)
+
+        // Verify end-to-end UsageAnalyticsAggregator strict monotonicity across 7D < 30D < 180D
+        let agg7 = UsageAnalyticsAggregator.aggregate(snapshots: [snap], timeRange: .sevenDays, providerFilter: .claude, now: now)
+        let agg30 = UsageAnalyticsAggregator.aggregate(snapshots: [snap], timeRange: .thirtyDays, providerFilter: .claude, now: now)
+        let agg180 = UsageAnalyticsAggregator.aggregate(snapshots: [snap], timeRange: .oneEightyDays, providerFilter: .claude, now: now)
+
+        #expect(agg7.totalTokens == 3_000_000_000)
+        #expect(agg30.totalTokens == 18_000_000_000)
+        #expect(agg180.totalTokens >= 68_000_000_000)
+        #expect(agg7.totalTokens < agg30.totalTokens)
+        #expect(agg30.totalTokens < agg180.totalTokens)
+
+        // Realistic cache-read-weighted API cost: 7D (~$2k) < 30D (~$13k) < 180D (~$50k), NEVER $47k in 7D!
+        #expect(agg7.estimatedAPICostUSD < 5_000.0)
+        #expect(agg7.estimatedAPICostUSD < agg30.estimatedAPICostUSD)
+        #expect(agg30.estimatedAPICostUSD < agg180.estimatedAPICostUSD)
+
+        // Windowed models: 7D excludes 90d-only Claude Opus 5; 180D includes it without duplicate names
+        #expect(!agg7.mostUsedModels.contains(where: { $0.name == "Claude Opus 5" }))
+        #expect(agg7.mostUsedModels.map(\.name).contains("Claude Opus 5.5"))
+        #expect(agg180.mostUsedModels.map(\.name).contains("Claude Opus 5"))
+
+        // Windowed projects: 7D only shows active-7d (1 top-level session); 30D shows both
+        #expect(agg7.mostEditedProjects.map(\.name) == ["active-7d"])
+        #expect(agg7.mostEditedProjects.first?.sessions == 1)
+        #expect(Set(agg30.mostEditedProjects.map(\.name)) == Set(["active-7d", "older-30d"]))
+    }
 }

@@ -405,6 +405,12 @@ public final class CodexProvider: UsageProvider {
         var sessions: Int = 0
         var tokens: Int = 0
         var requests: Int = 0
+        var inputTokens: Int = 0
+        var outputTokens: Int = 0
+        var cacheReadTokens: Int = 0
+        var cacheWriteTokens: Int = 0
+        var modelTokens: [String: Int] = [:]
+        var projectSessions: [String: Int] = [:]
     }
 
     private struct ProjectAccumulator {
@@ -432,6 +438,7 @@ public final class CodexProvider: UsageProvider {
 
         let decoder = JSONDecoder()
         let calendar = Calendar.current
+        let homePath = fileSystem.homeDirectory.standardizedFileURL.path
 
         var sessionsToday = 0
         var sessionsLast7Days = 0
@@ -601,6 +608,11 @@ public final class CodexProvider: UsageProvider {
             }
 
             var fileTotalTokens = 0
+            var fileInputTokens = 0
+            var fileOutputTokens = 0
+            var fileCacheReadTokens = 0
+            var fileCacheWriteTokens = 0
+            var fileModelKey: String?
             if let usage = finalTokenUsage {
                 let input = max(0, usage.inputTokens ?? 0)
                 let cached = max(0, usage.cachedInputTokens ?? 0)
@@ -609,6 +621,10 @@ public final class CodexProvider: UsageProvider {
                 let reasoning = max(0, usage.reasoningOutputTokens ?? 0)
                 let total = max(0, usage.totalTokens ?? (input + output))
                 fileTotalTokens = total
+                fileInputTokens = input
+                fileOutputTokens = output
+                fileCacheReadTokens = cached
+                fileCacheWriteTokens = cacheWrite
 
                 totalInputTokensAllTime += input
                 totalOutputTokensAllTime += output
@@ -627,6 +643,7 @@ public final class CodexProvider: UsageProvider {
                 }
 
                 let modelKey = sessionModel ?? "Codex"
+                fileModelKey = modelKey
                 var acc = perModelMap[modelKey, default: ModelAccumulator()]
                 acc.inputTokens += input
                 acc.outputTokens += output
@@ -634,6 +651,29 @@ public final class CodexProvider: UsageProvider {
                 acc.reasoningTokens += reasoning
                 acc.requestCount += max(1, tokenEventCount)
                 perModelMap[modelKey] = acc
+            }
+
+            // Normalize project path (excluding generic root directories like ~, ~/Documents, /tmp, /)
+            var normalizedProjectPath: String?
+            if let rawCwd = sessionCwd {
+                let normalizedURL = URL(fileURLWithPath: rawCwd).standardizedFileURL
+                let candidatePath = normalizedURL.path
+                if !candidatePath.isEmpty && !Self.isGenericRootDirectory(candidatePath, homePath: homePath) {
+                    normalizedProjectPath = candidatePath
+                    let candidateName = normalizedURL.lastPathComponent
+                    let projectName = (candidateName.isEmpty || candidateName == "/") ? candidatePath : candidateName
+                    var projAcc = projectMap[candidatePath] ?? ProjectAccumulator(name: projectName, path: candidatePath)
+                    projAcc.sessions += 1
+                    projAcc.tokens += fileTotalTokens
+                    if let effectiveDate {
+                        if let existing = projAcc.lastActiveAt {
+                            if effectiveDate > existing { projAcc.lastActiveAt = effectiveDate }
+                        } else {
+                            projAcc.lastActiveAt = effectiveDate
+                        }
+                    }
+                    projectMap[candidatePath] = projAcc
+                }
             }
 
             // Bucket daily activity by session day (using effective timestamp or YYYY/MM/DD path date)
@@ -644,28 +684,17 @@ public final class CodexProvider: UsageProvider {
             dayAcc.sessions += 1
             dayAcc.tokens += fileTotalTokens
             dayAcc.requests += tokenEventCount
-            dailyMap[dayKey] = dayAcc
-
-            // Aggregate project activity by normalized cwd
-            if let rawCwd = sessionCwd {
-                let normalizedURL = URL(fileURLWithPath: rawCwd).standardizedFileURL
-                let normalizedPath = normalizedURL.path
-                if !normalizedPath.isEmpty {
-                    let candidateName = normalizedURL.lastPathComponent
-                    let projectName = (candidateName.isEmpty || candidateName == "/") ? normalizedPath : candidateName
-                    var projAcc = projectMap[normalizedPath] ?? ProjectAccumulator(name: projectName, path: normalizedPath)
-                    projAcc.sessions += 1
-                    projAcc.tokens += fileTotalTokens
-                    if let effectiveDate {
-                        if let existing = projAcc.lastActiveAt {
-                            if effectiveDate > existing { projAcc.lastActiveAt = effectiveDate }
-                        } else {
-                            projAcc.lastActiveAt = effectiveDate
-                        }
-                    }
-                    projectMap[normalizedPath] = projAcc
-                }
+            dayAcc.inputTokens += fileInputTokens
+            dayAcc.outputTokens += fileOutputTokens
+            dayAcc.cacheReadTokens += fileCacheReadTokens
+            dayAcc.cacheWriteTokens += fileCacheWriteTokens
+            if let fileModelKey, fileTotalTokens > 0 {
+                dayAcc.modelTokens[fileModelKey, default: 0] += fileTotalTokens
             }
+            if let normalizedProjectPath {
+                dayAcc.projectSessions[normalizedProjectPath, default: 0] += 1
+            }
+            dailyMap[dayKey] = dayAcc
         }
 
         let perModel: [ModelBreakdown] = perModelMap
@@ -699,7 +728,13 @@ public final class CodexProvider: UsageProvider {
                     provider: .codex,
                     sessions: acc.sessions,
                     tokens: acc.tokens,
-                    requests: acc.requests
+                    requests: acc.requests,
+                    inputTokens: acc.inputTokens,
+                    outputTokens: acc.outputTokens,
+                    cacheReadTokens: acc.cacheReadTokens,
+                    cacheWriteTokens: acc.cacheWriteTokens,
+                    modelTokens: acc.modelTokens,
+                    projectSessions: acc.projectSessions
                 )
             }
             .sorted { $0.date < $1.date }
@@ -717,11 +752,11 @@ public final class CodexProvider: UsageProvider {
                     )
                 }
                 .sorted { lhs, rhs in
-                    if lhs.tokens != rhs.tokens {
-                        return lhs.tokens > rhs.tokens
-                    }
                     if lhs.sessions != rhs.sessions {
                         return lhs.sessions > rhs.sessions
+                    }
+                    if lhs.tokens != rhs.tokens {
+                        return lhs.tokens > rhs.tokens
                     }
                     let ld = lhs.lastActiveAt ?? .distantPast
                     let rd = rhs.lastActiveAt ?? .distantPast
@@ -761,6 +796,23 @@ public final class CodexProvider: UsageProvider {
             stats: stats,
             latestRateLimit: bestRateLimit?.value
         )
+    }
+
+    private static func isGenericRootDirectory(_ normalizedPath: String, homePath: String) -> Bool {
+        let lower = normalizedPath.lowercased()
+        let lowerHome = homePath.lowercased()
+        let genericDirs: Set<String> = [
+            "/",
+            "/tmp",
+            "/private/tmp",
+            "/var",
+            "/users",
+            lowerHome,
+            "\(lowerHome)/documents",
+            "\(lowerHome)/desktop",
+            "\(lowerHome)/downloads"
+        ]
+        return genericDirs.contains(lower)
     }
 
     private static func parseSessionPathDate(from url: URL, calendar: Calendar) -> Date? {

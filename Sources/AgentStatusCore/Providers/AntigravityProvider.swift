@@ -942,6 +942,12 @@ public final class AntigravityProvider: UsageProvider {
         var sessions: Int = 0
         var tokens: Int = 0
         var requests: Int = 0
+        var inputTokens: Int = 0
+        var outputTokens: Int = 0
+        var cacheReadTokens: Int = 0
+        var cacheWriteTokens: Int = 0
+        var modelTokens: [String: Int] = [:]
+        var projectSessions: [String: Int] = [:]
     }
 
     private struct ProjectAccumulator {
@@ -1101,20 +1107,26 @@ public final class AntigravityProvider: UsageProvider {
                     }
                 }
 
-                // Merge per-day token/request counts from transcript into dailyBuckets
-                if !parsed.dailyTokens.isEmpty || !parsed.dailyRequests.isEmpty {
-                    for (dayKey, dayTokens) in parsed.dailyTokens {
-                        let dayDate = parsed.dailyDates[dayKey] ?? sessionDayStart
-                        var bucket = dailyBuckets[dayKey] ?? DayBucket(date: dayDate)
-                        bucket.tokens += dayTokens
-                        dailyBuckets[dayKey] = bucket
+                // Merge per-day token/request/model counts from transcript into dailyBuckets
+                let allParsedDayKeys = Set(parsed.dailyDates.keys)
+                    .union(parsed.dailyTokens.keys)
+                    .union(parsed.dailyRequests.keys)
+                    .union(parsed.dailyModelTokens.keys)
+                for dayKey in allParsedDayKeys {
+                    let dayDate = parsed.dailyDates[dayKey] ?? sessionDayStart
+                    var bucket = dailyBuckets[dayKey] ?? DayBucket(date: dayDate)
+                    bucket.tokens += parsed.dailyTokens[dayKey] ?? 0
+                    bucket.requests += parsed.dailyRequests[dayKey] ?? 0
+                    bucket.inputTokens += parsed.dailyInputTokens[dayKey] ?? 0
+                    bucket.outputTokens += parsed.dailyOutputTokens[dayKey] ?? 0
+                    bucket.cacheReadTokens += parsed.dailyCacheReadTokens[dayKey] ?? 0
+                    bucket.cacheWriteTokens += parsed.dailyCacheWriteTokens[dayKey] ?? 0
+                    if let dayModels = parsed.dailyModelTokens[dayKey] {
+                        for (modelName, modelToks) in dayModels {
+                            bucket.modelTokens[modelName, default: 0] += modelToks
+                        }
                     }
-                    for (dayKey, dayRequests) in parsed.dailyRequests {
-                        let dayDate = parsed.dailyDates[dayKey] ?? sessionDayStart
-                        var bucket = dailyBuckets[dayKey] ?? DayBucket(date: dayDate)
-                        bucket.requests += dayRequests
-                        dailyBuckets[dayKey] = bucket
-                    }
+                    dailyBuckets[dayKey] = bucket
                 }
 
                 for (modelName, totals) in parsed.perModel {
@@ -1147,6 +1159,10 @@ public final class AntigravityProvider: UsageProvider {
             }
 
             if let projectPath = detectedProjectPath {
+                var dayBucketForProject = dailyBuckets[sessionDayKey] ?? DayBucket(date: sessionDayStart)
+                dayBucketForProject.projectSessions[projectPath, default: 0] += 1
+                dailyBuckets[sessionDayKey] = dayBucketForProject
+
                 let projectKey = projectPath.lowercased()
                 let projectName = URL(fileURLWithPath: projectPath).lastPathComponent
                 var acc = projectTotals[projectKey] ?? ProjectAccumulator(name: projectName, path: projectPath)
@@ -1171,15 +1187,21 @@ public final class AntigravityProvider: UsageProvider {
                     provider: .antigravity,
                     sessions: bucket.sessions,
                     tokens: bucket.tokens,
-                    requests: bucket.requests
+                    requests: bucket.requests,
+                    inputTokens: bucket.inputTokens,
+                    outputTokens: bucket.outputTokens,
+                    cacheReadTokens: bucket.cacheReadTokens,
+                    cacheWriteTokens: bucket.cacheWriteTokens,
+                    modelTokens: bucket.modelTokens,
+                    projectSessions: bucket.projectSessions
                 )
             }
 
         let topProjects: [ProjectActivityStat] = projectTotals
             .values
             .sorted { lhs, rhs in
-                if lhs.tokens != rhs.tokens { return lhs.tokens > rhs.tokens }
                 if lhs.sessions != rhs.sessions { return lhs.sessions > rhs.sessions }
+                if lhs.tokens != rhs.tokens { return lhs.tokens > rhs.tokens }
                 let ld = lhs.lastActiveAt ?? .distantPast
                 let rd = rhs.lastActiveAt ?? .distantPast
                 if ld != rd { return ld > rd }
@@ -1258,6 +1280,11 @@ public final class AntigravityProvider: UsageProvider {
         var hourlyCounts: [Int: Int] = [:]
         var perModel: [String: ModelTokenTotals] = [:]
         var dailyTokens: [String: Int] = [:]
+        var dailyInputTokens: [String: Int] = [:]
+        var dailyOutputTokens: [String: Int] = [:]
+        var dailyCacheReadTokens: [String: Int] = [:]
+        var dailyCacheWriteTokens: [String: Int] = [:]
+        var dailyModelTokens: [String: [String: Int]] = [:]
         var dailyRequests: [String: Int] = [:]
         var dailyDates: [String: Date] = [:]
     }
@@ -1382,6 +1409,10 @@ public final class AntigravityProvider: UsageProvider {
             result.cacheReadTokensAllTime += cached
             result.cacheWriteTokensAllTime += cacheWrite
             result.dailyTokens[dayKey, default: 0] += lineTotal
+            result.dailyInputTokens[dayKey, default: 0] += input
+            result.dailyOutputTokens[dayKey, default: 0] += output
+            result.dailyCacheReadTokens[dayKey, default: 0] += cached
+            result.dailyCacheWriteTokens[dayKey, default: 0] += cacheWrite
 
             if eventDate >= sevenDaysAgo {
                 result.inputTokensLast7Days += input
@@ -1399,6 +1430,10 @@ public final class AntigravityProvider: UsageProvider {
                 messageDict?["model"],
                 usageDict["model"]
             ) {
+                var dayModels = result.dailyModelTokens[dayKey] ?? [:]
+                dayModels[modelName, default: 0] += lineTotal
+                result.dailyModelTokens[dayKey] = dayModels
+
                 var totals = result.perModel[modelName] ?? ModelTokenTotals()
                 totals.input += input
                 totals.output += output
@@ -1521,9 +1556,20 @@ public final class AntigravityProvider: UsageProvider {
         let standardized = URL(fileURLWithPath: cleaned).standardizedFileURL.path
         guard standardized.count > 1 else { return nil }
 
-        // Exclude home root itself, hidden app data dirs (~/.gemini, ~/.claude, ~/.codex), and system directories.
+        // Exclude home root itself, generic parent folders, hidden app data dirs, and system directories.
         let homePath = homeDirectory.standardizedFileURL.path
-        if standardized == homePath { return nil }
+        let excludedExactPaths: Set<String> = [
+            "/",
+            "/Users",
+            homePath,
+            "\(homePath)/Documents",
+            "\(homePath)/Desktop",
+            "\(homePath)/Downloads",
+            "\(homePath)/Projects",
+            "\(homePath)/Code",
+            "\(homePath)/Developer"
+        ]
+        if excludedExactPaths.contains(standardized) { return nil }
 
         let excludedPrefixes = [
             "\(homePath)/.gemini",

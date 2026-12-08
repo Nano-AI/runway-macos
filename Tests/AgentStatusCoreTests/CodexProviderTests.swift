@@ -1002,4 +1002,99 @@ struct CodexProviderTests {
         #expect(stats.hourlyActivity[16] == 1)
         #expect(stats.hourlyActivity[10] == 1)
     }
+
+    @Test("DailyActivityPoint populates per-day token splits, modelTokens, and filtered projectSessions, and ranks topProjects by sessions first")
+    func dailyActivityPerDayWindowingFieldsAndSessionFirstProjectRanking() async throws {
+        let authJSON = """
+        { "auth_mode": "apikey", "OPENAI_API_KEY": "sk-test" }
+        """
+
+        let calendar = Calendar.current
+        let todayKey = DailyActivityPoint.dateKey(for: fixedNow, calendar: calendar)
+        let tenDaysAgo = fixedNow.addingTimeInterval(-10 * 86_400)
+        let tenDaysKey = DailyActivityPoint.dateKey(for: tenDaysAgo, calendar: calendar)
+
+        // Today Session A: runway (trailing slash), gpt-5-codex, 2 cumulative events (final = 4500)
+        let todayA = """
+        {"timestamp":"\(isoTimestamp(fixedNow.addingTimeInterval(-3_600)))","type":"session_meta","payload":{"cwd":"/Users/testuser/Documents/runway/"}}
+        {"timestamp":"\(isoTimestamp(fixedNow.addingTimeInterval(-3_500)))","type":"turn_context","payload":{"model":"gpt-5-codex"}}
+        {"timestamp":"\(isoTimestamp(fixedNow.addingTimeInterval(-3_400)))","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":200,"cache_write_input_tokens":50,"output_tokens":100,"total_tokens":1100}}}}
+        {"timestamp":"\(isoTimestamp(fixedNow.addingTimeInterval(-3_000)))","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":4000,"cached_input_tokens":1500,"cache_write_input_tokens":200,"output_tokens":500,"total_tokens":4500}}}}
+        """
+
+        // Today Session B: runway, o3-mini (total = 1300)
+        let todayB = """
+        {"timestamp":"\(isoTimestamp(fixedNow.addingTimeInterval(-1_800)))","type":"turn_context","payload":{"cwd":"/Users/testuser/Documents/runway","model":"o3-mini"}}
+        {"timestamp":"\(isoTimestamp(fixedNow.addingTimeInterval(-1_700)))","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":200,"cache_write_input_tokens":50,"output_tokens":300,"total_tokens":1300}}}}
+        """
+
+        // Today generic root dirs that MUST be excluded from projectSessions & topProjects
+        let genericDocs = """
+        {"timestamp":"\(isoTimestamp(fixedNow.addingTimeInterval(-1_200)))","type":"session_meta","payload":{"cwd":"/Users/testuser/Documents","model":"gpt-5-codex"}}
+        {"timestamp":"\(isoTimestamp(fixedNow.addingTimeInterval(-1_100)))","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":500,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":100,"total_tokens":600}}}}
+        """
+        let genericHome = """
+        {"timestamp":"\(isoTimestamp(fixedNow.addingTimeInterval(-900)))","type":"session_meta","payload":{"cwd":"/Users/testuser"}}
+        """
+        let genericTmp = """
+        {"timestamp":"\(isoTimestamp(fixedNow.addingTimeInterval(-800)))","type":"session_meta","payload":{"cwd":"/tmp"}}
+        """
+        let genericRoot = """
+        {"timestamp":"\(isoTimestamp(fixedNow.addingTimeInterval(-700)))","type":"session_meta","payload":{"cwd":"/"}}
+        """
+
+        // 10 days ago: 1 session with huge tokens (45,000) -> must still rank BELOW runway (2 sessions)
+        let oldBig = """
+        {"timestamp":"\(isoTimestamp(tenDaysAgo))","type":"session_meta","payload":{"cwd":"/Users/testuser/work/big-tokens-one-session","model":"gpt-5-codex"}}
+        {"timestamp":"\(isoTimestamp(tenDaysAgo.addingTimeInterval(60)))","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":40000,"cached_input_tokens":10000,"cache_write_input_tokens":500,"output_tokens":5000,"total_tokens":45000}}}}
+        """
+
+        let fs = InMemoryFileSystem(files: [
+            "/Users/testuser/.codex/auth.json": .init(data: Data(authJSON.utf8), modifiedAt: fixedNow),
+            "/Users/testuser/.codex/sessions/2026/07/20/rollout-a.jsonl": .init(data: Data(todayA.utf8), modifiedAt: fixedNow.addingTimeInterval(-3_000)),
+            "/Users/testuser/.codex/sessions/2026/07/20/rollout-b.jsonl": .init(data: Data(todayB.utf8), modifiedAt: fixedNow.addingTimeInterval(-1_700)),
+            "/Users/testuser/.codex/sessions/2026/07/20/rollout-docs.jsonl": .init(data: Data(genericDocs.utf8), modifiedAt: fixedNow.addingTimeInterval(-1_100)),
+            "/Users/testuser/.codex/sessions/2026/07/20/rollout-home.jsonl": .init(data: Data(genericHome.utf8), modifiedAt: fixedNow.addingTimeInterval(-900)),
+            "/Users/testuser/.codex/sessions/2026/07/20/rollout-tmp.jsonl": .init(data: Data(genericTmp.utf8), modifiedAt: fixedNow.addingTimeInterval(-800)),
+            "/Users/testuser/.codex/sessions/2026/07/20/rollout-root.jsonl": .init(data: Data(genericRoot.utf8), modifiedAt: fixedNow.addingTimeInterval(-700)),
+            "/Users/testuser/.codex/sessions/2026/07/10/rollout-big.jsonl": .init(data: Data(oldBig.utf8), modifiedAt: tenDaysAgo)
+        ])
+
+        let http = StubHTTPClient { _ in throw URLError(.badURL) }
+        let provider = CodexProvider(httpClient: http, fileSystem: fs, environment: [:])
+        let snapshot = await provider.fetchSnapshot(now: fixedNow)
+
+        let stats = try #require(snapshot.localStats)
+        let byKey = Dictionary(uniqueKeysWithValues: stats.dailyActivity.map { ($0.id, $0) })
+
+        let todayPoint = try #require(byKey[todayKey])
+        #expect(todayPoint.inputTokens == 5_500)
+        #expect(todayPoint.outputTokens == 900)
+        #expect(todayPoint.cacheReadTokens == 1_700)
+        #expect(todayPoint.cacheWriteTokens == 250)
+        #expect(todayPoint.modelTokens == [
+            "gpt-5-codex": 5_100,
+            "o3-mini": 1_300
+        ])
+        #expect(todayPoint.projectSessions == [
+            "/Users/testuser/Documents/runway": 2
+        ])
+
+        let oldPoint = try #require(byKey[tenDaysKey])
+        #expect(oldPoint.inputTokens == 40_000)
+        #expect(oldPoint.outputTokens == 5_000)
+        #expect(oldPoint.cacheReadTokens == 10_000)
+        #expect(oldPoint.cacheWriteTokens == 500)
+        #expect(oldPoint.modelTokens == ["gpt-5-codex": 45_000])
+        #expect(oldPoint.projectSessions == ["/Users/testuser/work/big-tokens-one-session": 1])
+
+        // topProjects excludes generic root dirs and ranks by sessions descending first, then tokens descending
+        #expect(stats.topProjects.count == 2)
+        #expect(stats.topProjects[0].name == "runway")
+        #expect(stats.topProjects[0].sessions == 2)
+        #expect(stats.topProjects[0].tokens == 5_800)
+        #expect(stats.topProjects[1].name == "big-tokens-one-session")
+        #expect(stats.topProjects[1].sessions == 1)
+        #expect(stats.topProjects[1].tokens == 45_000)
+    }
 }

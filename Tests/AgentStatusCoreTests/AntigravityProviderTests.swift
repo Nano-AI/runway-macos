@@ -822,10 +822,36 @@ struct AntigravityProviderTests {
         #expect(todayPoint?.sessions == 2)
         #expect(todayPoint?.tokens == 2_300)
         #expect(todayPoint?.requests == 2)
+        #expect(todayPoint?.inputTokens == 1_400)
+        #expect(todayPoint?.outputTokens == 600)
+        #expect(todayPoint?.cacheReadTokens == 200)
+        #expect(todayPoint?.cacheWriteTokens == 100)
+        #expect(todayPoint?.modelTokens["gemini-2.5-pro"] == 2_300)
 
         #expect(daily.first { $0.id == key3d }?.sessions == 1)
-        #expect(daily.first { $0.id == key25d }?.tokens == 4_750)
-        #expect(daily.first { $0.id == key110d }?.tokens == 2_400)
+
+        let point25d = daily.first { $0.id == key25d }
+        #expect(point25d?.tokens == 4_750)
+        #expect(point25d?.inputTokens == 3_000)
+        #expect(point25d?.outputTokens == 1_000)
+        #expect(point25d?.cacheReadTokens == 500)
+        #expect(point25d?.cacheWriteTokens == 250)
+        #expect(point25d?.modelTokens["gemini-2.5-flash"] == 4_750)
+
+        let point110d = daily.first { $0.id == key110d }
+        #expect(point110d?.tokens == 2_400)
+        #expect(point110d?.inputTokens == 2_000)
+        #expect(point110d?.outputTokens == 400)
+        #expect(point110d?.modelTokens["gemini-2.5-pro"] == 2_400)
+
+        // Verify strict monotonic windowing through UsageAnalyticsAggregator (7D < 30D < 180D)
+        let agg7 = UsageAnalyticsAggregator.aggregate(snapshots: [snapshot], timeRange: .sevenDays, providerFilter: .antigravity, now: fixedNow, calendar: calendar)
+        let agg30 = UsageAnalyticsAggregator.aggregate(snapshots: [snapshot], timeRange: .thirtyDays, providerFilter: .antigravity, now: fixedNow, calendar: calendar)
+        let agg180 = UsageAnalyticsAggregator.aggregate(snapshots: [snapshot], timeRange: .oneEightyDays, providerFilter: .antigravity, now: fixedNow, calendar: calendar)
+        #expect(agg7.totalTokens == 2_300)
+        #expect(agg30.totalTokens == 7_050)
+        #expect(agg180.totalTokens == 9_450)
+        #expect(agg7.totalTokens < agg30.totalTokens && agg30.totalTokens < agg180.totalTokens)
     }
 
     @Test("Extracts topProjects from JSONL metadata and workspace headers, excludes internal paths, ranks and caps to 10")
@@ -851,7 +877,7 @@ struct AntigravityProviderTests {
         entries[runway2] = .init(data: Data(), modifiedAt: fixedNow.addingTimeInterval(-600), isDirectory: true, isExecutable: false)
         entries["\(runway2)/.system_generated/logs/transcript.jsonl"] = .init(data: Data(runwayT2.utf8), modifiedAt: fixedNow.addingTimeInterval(-600), isDirectory: false, isExecutable: false)
 
-        // Internal ~/.gemini path should be ignored
+        // Internal ~/.gemini path and generic root ~/Documents should be ignored
         let internalConv = "\(brainRoot)/conv-internal"
         let internalTranscript = """
         {"workspace_path":"/Users/tester/.gemini/antigravity/brain/conv-internal"}
@@ -859,6 +885,14 @@ struct AntigravityProviderTests {
         """
         entries[internalConv] = .init(data: Data(), modifiedAt: fixedNow.addingTimeInterval(-900), isDirectory: true, isExecutable: false)
         entries["\(internalConv)/.system_generated/logs/transcript.jsonl"] = .init(data: Data(internalTranscript.utf8), modifiedAt: fixedNow.addingTimeInterval(-900), isDirectory: false, isExecutable: false)
+
+        let genericRootConv = "\(brainRoot)/conv-generic-root"
+        let genericRootTranscript = """
+        {"cwd":"/Users/tester/Documents"}
+        {"role":"assistant","usage":{"input_tokens":50000,"output_tokens":0}}
+        """
+        entries[genericRootConv] = .init(data: Data(), modifiedAt: fixedNow.addingTimeInterval(-950), isDirectory: true, isExecutable: false)
+        entries["\(genericRootConv)/.system_generated/logs/transcript.jsonl"] = .init(data: Data(genericRootTranscript.utf8), modifiedAt: fixedNow.addingTimeInterval(-950), isDirectory: false, isExecutable: false)
 
         // Add 11 more distinct projects so we verify capping at top 10
         for idx in 1...11 {
@@ -891,9 +925,10 @@ struct AntigravityProviderTests {
         let snapshot = await provider.fetchSnapshot(now: fixedNow)
         let projects = snapshot.localStats?.topProjects ?? []
 
-        // Capped to top 10, internal ~/.gemini path excluded
+        // Capped to top 10, internal ~/.gemini and generic ~/Documents excluded
         #expect(projects.count == 10)
         #expect(!projects.contains(where: { $0.path.contains(".gemini") }))
+        #expect(!projects.contains(where: { $0.path == "/Users/tester/Documents" }))
 
         // Top project is deduplicated "runway" with 2 sessions & 8,500 tokens
         #expect(projects.first?.name == "runway")
@@ -903,7 +938,13 @@ struct AntigravityProviderTests {
         #expect(projects.first?.tokens == 8_500)
         #expect(projects.first?.lastActiveAt == fixedNow.addingTimeInterval(-600))
 
-        // Second is project-11 (1,100 tokens)
+        // DailyActivityPoint records per-day projectSessions (excluding internal & generic roots)
+        let todayKey = DailyActivityPoint.dateKey(for: fixedNow)
+        let todayActivity = snapshot.localStats?.dailyActivity.first { $0.id == todayKey }
+        #expect(todayActivity?.projectSessions["/Users/tester/Documents/runway"] == 2)
+        #expect(todayActivity?.projectSessions["/Users/tester/Documents"] == nil)
+
+        // Second is project-11 (1 session, highest tie-break tokens: 1,100)
         #expect(projects[1].name == "project-11")
         #expect(projects[1].tokens == 1_100)
 

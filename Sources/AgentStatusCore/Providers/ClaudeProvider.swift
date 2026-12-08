@@ -784,13 +784,64 @@ public final class ClaudeProvider: UsageProvider, Sendable {
         }
         for point in jsonl {
             if let existing = merged[point.id] {
+                let mergedTokens = max(existing.tokens, point.tokens)
+
+                let cacheSplitSum = existing.inputTokens + existing.outputTokens + existing.cacheReadTokens + existing.cacheWriteTokens
+                let jsonlSplitSum = point.inputTokens + point.outputTokens + point.cacheReadTokens + point.cacheWriteTokens
+
+                var mergedIn: Int
+                var mergedOut: Int
+                var mergedCR: Int
+                var mergedCW: Int
+                if jsonlSplitSum >= cacheSplitSum && jsonlSplitSum > 0 {
+                    mergedIn = point.inputTokens
+                    mergedOut = point.outputTokens
+                    mergedCR = point.cacheReadTokens
+                    mergedCW = point.cacheWriteTokens
+                } else if cacheSplitSum > 0 {
+                    mergedIn = existing.inputTokens
+                    mergedOut = existing.outputTokens
+                    mergedCR = existing.cacheReadTokens
+                    mergedCW = existing.cacheWriteTokens
+                } else {
+                    mergedIn = 0
+                    mergedOut = 0
+                    mergedCR = 0
+                    mergedCW = 0
+                }
+
+                let chosenSplit = mergedIn + mergedOut + mergedCR + mergedCW
+                if mergedTokens > chosenSplit && chosenSplit > 0 {
+                    let scale = Double(mergedTokens) / Double(chosenSplit)
+                    mergedIn = Int((Double(mergedIn) * scale).rounded())
+                    mergedOut = Int((Double(mergedOut) * scale).rounded())
+                    mergedCW = Int((Double(mergedCW) * scale).rounded())
+                    mergedCR = max(0, mergedTokens - mergedIn - mergedOut - mergedCW)
+                }
+
+                var mergedModels = existing.modelTokens
+                for (modelName, count) in point.modelTokens {
+                    mergedModels[modelName] = max(mergedModels[modelName] ?? 0, count)
+                }
+
+                var mergedProjects = existing.projectSessions
+                for (projectPath, count) in point.projectSessions {
+                    mergedProjects[projectPath] = max(mergedProjects[projectPath] ?? 0, count)
+                }
+
                 merged[point.id] = DailyActivityPoint(
                     id: point.id,
                     date: point.date,
                     provider: .claude,
                     sessions: max(existing.sessions, point.sessions),
-                    tokens: max(existing.tokens, point.tokens),
-                    requests: max(existing.requests, point.requests)
+                    tokens: mergedTokens,
+                    requests: max(existing.requests, point.requests),
+                    inputTokens: mergedIn,
+                    outputTokens: mergedOut,
+                    cacheReadTokens: mergedCR,
+                    cacheWriteTokens: mergedCW,
+                    modelTokens: mergedModels,
+                    projectSessions: mergedProjects
                 )
             } else {
                 merged[point.id] = point
@@ -811,12 +862,80 @@ public final class ClaudeProvider: UsageProvider, Sendable {
         let startOfToday = calendar.startOfDay(for: now)
         let sevenDayCutoff = calendar.date(byAdding: .day, value: -6, to: startOfToday) ?? now.addingTimeInterval(-Self.sevenDaysInterval)
 
+        struct TokenSplitRatio {
+            let inputFrac: Double
+            let outputFrac: Double
+            let cacheWriteFrac: Double
+        }
+
         struct CacheDayAccumulator {
             var date: Date
             var sessions: Int = 0
             var tokens: Int = 0
             var requests: Int = 0
+            var inputTokens: Int = 0
+            var outputTokens: Int = 0
+            var cacheReadTokens: Int = 0
+            var cacheWriteTokens: Int = 0
+            var modelTokens: [String: Int] = [:]
         }
+
+        // Precompute per-model and blended 4-part token split ratios from modelUsage
+        // so dailyModelTokens days have exact cache_read / cache_write / output / input attribution.
+        var totalInput = 0
+        var totalOutput = 0
+        var totalCacheRead = 0
+        var totalCacheWrite = 0
+        var perModel: [ModelBreakdown] = []
+        var modelSplitRatios: [String: TokenSplitRatio] = [:]
+
+        for (modelID, usage) in cache.resolvedModelUsage {
+            let input = max(0, usage.resolvedInputTokens)
+            let output = max(0, usage.resolvedOutputTokens)
+            let cacheRead = max(0, usage.resolvedCacheReadTokens)
+            let cacheWrite = max(0, usage.resolvedCacheCreationTokens)
+            let cachedCombined = cacheRead + cacheWrite
+            let modelSum = input + output + cachedCombined
+            let requests = usage.resolvedTotalRequests
+            totalInput += input
+            totalOutput += output
+            totalCacheRead += cacheRead
+            totalCacheWrite += cacheWrite
+
+            if modelSum > 0 {
+                let denom = Double(modelSum)
+                modelSplitRatios[modelID.lowercased()] = TokenSplitRatio(
+                    inputFrac: Double(input) / denom,
+                    outputFrac: Double(output) / denom,
+                    cacheWriteFrac: Double(cacheWrite) / denom
+                )
+            }
+
+            if modelSum > 0 || (requests ?? 0) > 0 {
+                perModel.append(
+                    ModelBreakdown(
+                        id: modelID,
+                        name: Self.formatLocalModelName(modelID),
+                        usedPercent: nil,
+                        resetsAt: nil,
+                        inputTokens: input,
+                        outputTokens: output,
+                        cachedTokens: cachedCombined,
+                        reasoningTokens: nil,
+                        requestCount: requests
+                    )
+                )
+            }
+        }
+
+        let modelTotalTokens = totalInput + totalOutput + totalCacheRead + totalCacheWrite
+        let blendedRatio: TokenSplitRatio? = modelTotalTokens > 0
+            ? TokenSplitRatio(
+                inputFrac: Double(totalInput) / Double(modelTotalTokens),
+                outputFrac: Double(totalOutput) / Double(modelTotalTokens),
+                cacheWriteFrac: Double(totalCacheWrite) / Double(modelTotalTokens)
+            )
+            : nil
 
         var dailyMap: [String: CacheDayAccumulator] = [:]
         var sessionsToday = 0
@@ -858,16 +977,46 @@ public final class ClaudeProvider: UsageProvider, Sendable {
             }
         }
 
-        // Optional dailyModelTokens (used by some Claude Code versions for per-day token totals)
+        // Optional dailyModelTokens (used by Claude Code for per-day, per-model token totals)
         for dayEntry in cache.dailyModelTokens ?? [] {
             guard let dateStr = dayEntry.date else { continue }
-            let dayTotal = dayEntry.tokensByModel?.values.reduce(0, +) ?? 0
+            let tokensByModel = dayEntry.tokensByModel ?? [:]
+            let dayTotal = tokensByModel.values.reduce(0, +)
             let parsedDay = Self.parseDayKey(dateStr, calendar: calendar)
             let canonicalKey = parsedDay.map { DailyActivityPoint.dateKey(for: $0, calendar: calendar) } ?? dateStr
 
             if let parsedDay, dayTotal > 0 {
                 var acc = dailyMap[canonicalKey] ?? CacheDayAccumulator(date: parsedDay)
                 acc.tokens = max(acc.tokens, dayTotal)
+                var dayIn = 0
+                var dayOut = 0
+                var dayCR = 0
+                var dayCW = 0
+                var hasSplit = false
+
+                for (rawModel, count) in tokensByModel where count > 0 {
+                    let displayName = Self.formatLocalModelName(rawModel)
+                    acc.modelTokens[displayName, default: 0] += count
+                    if let ratio = modelSplitRatios[rawModel.lowercased()] ?? blendedRatio {
+                        hasSplit = true
+                        let mIn = Int((Double(count) * ratio.inputFrac).rounded())
+                        let mOut = Int((Double(count) * ratio.outputFrac).rounded())
+                        let mCW = Int((Double(count) * ratio.cacheWriteFrac).rounded())
+                        let mCR = max(0, count - mIn - mOut - mCW)
+                        dayIn += mIn
+                        dayOut += mOut
+                        dayCR += mCR
+                        dayCW += mCW
+                    }
+                }
+
+                if hasSplit {
+                    acc.inputTokens = max(acc.inputTokens, dayIn)
+                    acc.outputTokens = max(acc.outputTokens, dayOut)
+                    acc.cacheReadTokens = max(acc.cacheReadTokens, dayCR)
+                    acc.cacheWriteTokens = max(acc.cacheWriteTokens, dayCW)
+                }
+
                 dailyMap[canonicalKey] = acc
                 latestDailyDate = maxDate(latestDailyDate, parsedDay)
             }
@@ -885,41 +1034,6 @@ public final class ClaudeProvider: UsageProvider, Sendable {
             sessionsLast7Days = totalSessions
         }
 
-        var totalInput = 0
-        var totalOutput = 0
-        var totalCacheRead = 0
-        var totalCacheWrite = 0
-        var perModel: [ModelBreakdown] = []
-
-        for (modelID, usage) in cache.resolvedModelUsage {
-            let input = max(0, usage.resolvedInputTokens)
-            let output = max(0, usage.resolvedOutputTokens)
-            let cacheRead = max(0, usage.resolvedCacheReadTokens)
-            let cacheWrite = max(0, usage.resolvedCacheCreationTokens)
-            let cachedCombined = cacheRead + cacheWrite
-            let requests = usage.resolvedTotalRequests
-            totalInput += input
-            totalOutput += output
-            totalCacheRead += cacheRead
-            totalCacheWrite += cacheWrite
-
-            if input + output + cachedCombined > 0 || (requests ?? 0) > 0 {
-                perModel.append(
-                    ModelBreakdown(
-                        id: modelID,
-                        name: Self.formatLocalModelName(modelID),
-                        usedPercent: nil,
-                        resetsAt: nil,
-                        inputTokens: input,
-                        outputTokens: output,
-                        cachedTokens: cachedCombined,
-                        reasoningTokens: nil,
-                        requestCount: requests
-                    )
-                )
-            }
-        }
-
         perModel.sort { lhs, rhs in
             let lTotal = lhs.totalTokens ?? 0
             let rTotal = rhs.totalTokens ?? 0
@@ -930,18 +1044,33 @@ public final class ClaudeProvider: UsageProvider, Sendable {
         let dailyPoints: [DailyActivityPoint] = dailyMap
             .compactMap { key, acc -> DailyActivityPoint? in
                 guard acc.sessions > 0 || acc.tokens > 0 || acc.requests > 0 else { return nil }
+                var pIn = acc.inputTokens
+                var pOut = acc.outputTokens
+                var pCR = acc.cacheReadTokens
+                var pCW = acc.cacheWriteTokens
+                if pIn + pOut + pCR + pCW == 0, acc.tokens > 0, let ratio = blendedRatio {
+                    pIn = Int((Double(acc.tokens) * ratio.inputFrac).rounded())
+                    pOut = Int((Double(acc.tokens) * ratio.outputFrac).rounded())
+                    pCW = Int((Double(acc.tokens) * ratio.cacheWriteFrac).rounded())
+                    pCR = max(0, acc.tokens - pIn - pOut - pCW)
+                }
                 return DailyActivityPoint(
                     id: key,
                     date: acc.date,
                     provider: .claude,
                     sessions: acc.sessions,
                     tokens: acc.tokens,
-                    requests: acc.requests
+                    requests: acc.requests,
+                    inputTokens: pIn,
+                    outputTokens: pOut,
+                    cacheReadTokens: pCR,
+                    cacheWriteTokens: pCW,
+                    modelTokens: acc.modelTokens,
+                    projectSessions: [:]
                 )
             }
             .sorted { $0.id < $1.id }
 
-        let modelTotalTokens = totalInput + totalOutput + totalCacheRead + totalCacheWrite
         let totalTokens7d = modelTotalTokens > 0 ? modelTotalTokens : tokensFromDaily7d
         let allDailySessions = dailyPoints.reduce(0) { $0 + $1.sessions }
         let allTimeSessionsCandidate = max(cache.totalSessions ?? 0, allDailySessions)
@@ -1005,6 +1134,13 @@ public final class ClaudeProvider: UsageProvider, Sendable {
             var sessions: Set<String> = []
             var tokens: Int = 0
             var requests: Int = 0
+            var inputTokens: Int = 0
+            var outputTokens: Int = 0
+            var cacheReadTokens: Int = 0
+            var cacheWriteTokens: Int = 0
+            var modelTokens: [String: Int] = [:]
+            var projectSessions: [String: Set<String>] = [:]
+            var dirProjectSessions: [String: Int] = [:]
         }
 
         struct ProjectAccumulator {
@@ -1157,6 +1293,23 @@ public final class ClaudeProvider: UsageProvider, Sendable {
                 cacheReadAllScanned += item.cacheReadTokens
                 cacheWriteAllScanned += item.cacheWriteTokens
 
+                // Resolve project once per entry (for both topProjects and per-day projectSessions)
+                let resolvedProject: (name: String, path: String)?
+                if let cwd = item.projectCwd ?? discoveredFileCwd {
+                    let name = URL(fileURLWithPath: cwd).lastPathComponent
+                    resolvedProject = (name.isEmpty ? cwd : name, cwd)
+                } else {
+                    resolvedProject = folderProject
+                }
+                let validProject: (name: String, path: String)? = {
+                    guard let resolvedProject,
+                          !resolvedProject.name.isEmpty,
+                          !Self.isGenericRootProject(path: resolvedProject.path, homeDirectory: homeDirectory) else {
+                        return nil
+                    }
+                    return resolvedProject
+                }()
+
                 // Strict 7-day and today counters
                 let isWithin7d: Bool
                 if let timestamp = item.timestamp {
@@ -1177,9 +1330,23 @@ public final class ClaudeProvider: UsageProvider, Sendable {
                     let dayStart = calendar.startOfDay(for: timestamp)
                     let dayKey = DailyActivityPoint.dateKey(for: dayStart, calendar: calendar)
                     var bucket = dailyBuckets[dayKey] ?? DayBucket(date: dayStart)
-                    bucket.sessions.insert(item.sessionKey)
+                    if !isSubagentFile {
+                        bucket.sessions.insert(item.sessionKey)
+                        if let validProject {
+                            bucket.projectSessions[validProject.path, default: []].insert(item.sessionKey)
+                        }
+                    } else if bucket.sessions.isEmpty {
+                        // Ensure a day with only subagent entries still records activity
+                        bucket.sessions.insert(item.sessionKey)
+                    }
                     bucket.tokens += item.totalTokens
                     bucket.requests += 1
+                    bucket.inputTokens += item.inputTokens
+                    bucket.outputTokens += item.outputTokens
+                    bucket.cacheReadTokens += item.cacheReadTokens
+                    bucket.cacheWriteTokens += item.cacheWriteTokens
+                    let modelDisplayName = Self.formatLocalModelName(item.modelID)
+                    bucket.modelTokens[modelDisplayName, default: 0] += item.totalTokens
                     dailyBuckets[dayKey] = bucket
                 } else {
                     isWithin7d = true
@@ -1203,21 +1370,11 @@ public final class ClaudeProvider: UsageProvider, Sendable {
 
                 // Project activity attribution: track non-cached coding tokens (input + output)
                 // and only top-level sessions (never inflating session count from /subagents/ files).
-                let resolvedProject: (name: String, path: String)?
-                if let cwd = item.projectCwd ?? discoveredFileCwd {
-                    let name = URL(fileURLWithPath: cwd).lastPathComponent
-                    resolvedProject = (name.isEmpty ? cwd : name, cwd)
-                } else {
-                    resolvedProject = folderProject
-                }
-
-                if let resolvedProject,
-                   !resolvedProject.name.isEmpty,
-                   !Self.isGenericRootProject(path: resolvedProject.path, homeDirectory: homeDirectory) {
-                    let key = (resolvedProject.path.isEmpty ? resolvedProject.name : resolvedProject.path).lowercased()
+                if let validProject {
+                    let key = (validProject.path.isEmpty ? validProject.name : validProject.path).lowercased()
                     var proj = projectTotals[key] ?? ProjectAccumulator(
-                        name: resolvedProject.name,
-                        path: resolvedProject.path
+                        name: validProject.name,
+                        path: validProject.path
                     )
                     if !isSubagentFile {
                         proj.sessions.insert(item.sessionKey)
@@ -1302,6 +1459,21 @@ public final class ClaudeProvider: UsageProvider, Sendable {
                     lastActiveAt: newestModDate
                 )
             }
+
+            // Attribute every top-level session file to its day in dailyBuckets.dirProjectSessions
+            // so 7D / 30D / 180D windowed project rankings are exact across all project directories.
+            for topFile in topLevelFiles {
+                guard let modDate = fileSystem.modificationDate(at: topFile),
+                      modDate >= oneEightyDaysAgo,
+                      modDate <= now.addingTimeInterval(300) else {
+                    continue
+                }
+                let dayStart = calendar.startOfDay(for: modDate)
+                let dayKey = DailyActivityPoint.dateKey(for: dayStart, calendar: calendar)
+                var bucket = dailyBuckets[dayKey] ?? DayBucket(date: dayStart)
+                bucket.dirProjectSessions[resolvedProject.path, default: 0] += 1
+                dailyBuckets[dayKey] = bucket
+            }
         }
 
         guard foundAnyEntry || !mergedProjects.isEmpty else { return nil }
@@ -1328,14 +1500,26 @@ public final class ClaudeProvider: UsageProvider, Sendable {
             }
 
         let dailyPoints = dailyBuckets
-            .map { key, bucket in
-                DailyActivityPoint(
+            .map { key, bucket -> DailyActivityPoint in
+                var mergedProjectSessions: [String: Int] = bucket.dirProjectSessions
+                for (path, sessSet) in bucket.projectSessions {
+                    mergedProjectSessions[path] = max(mergedProjectSessions[path] ?? 0, sessSet.count)
+                }
+                let dirSessionSum = bucket.dirProjectSessions.values.reduce(0, +)
+                let effectiveSessions = max(bucket.sessions.count, dirSessionSum)
+                return DailyActivityPoint(
                     id: key,
                     date: bucket.date,
                     provider: .claude,
-                    sessions: bucket.sessions.count,
+                    sessions: effectiveSessions,
                     tokens: bucket.tokens,
-                    requests: bucket.requests
+                    requests: bucket.requests,
+                    inputTokens: bucket.inputTokens,
+                    outputTokens: bucket.outputTokens,
+                    cacheReadTokens: bucket.cacheReadTokens,
+                    cacheWriteTokens: bucket.cacheWriteTokens,
+                    modelTokens: bucket.modelTokens,
+                    projectSessions: mergedProjectSessions
                 )
             }
             .sorted { $0.id < $1.id }
