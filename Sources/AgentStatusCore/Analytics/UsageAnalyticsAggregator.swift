@@ -197,6 +197,20 @@ public enum UsageAnalyticsAggregator {
         // Most edited projects (merged across filtered providers)
         let mostEditedProjects = mergeProjects(from: filteredSnapshots)
 
+        let favoriteModel = mostUsedModels.first
+        let peakDay = contributionGrid
+            .filter { $0.totalTokens > 0 || $0.totalSessions > 0 }
+            .max { lhs, rhs in
+                if lhs.totalTokens != rhs.totalTokens {
+                    return lhs.totalTokens < rhs.totalTokens
+                }
+                if lhs.totalSessions != rhs.totalSessions {
+                    return lhs.totalSessions < rhs.totalSessions
+                }
+                return lhs.date < rhs.date
+            }
+        let averageTokensPerActiveDay = activeDays > 0 ? totalTokens / activeDays : 0
+
         return AggregatedUsageStats(
             timeRange: timeRange,
             providerFilter: providerFilter,
@@ -212,7 +226,11 @@ public enum UsageAnalyticsAggregator {
             mostUsedProvider: mostUsedProvider,
             mostUsedModels: mostUsedModels,
             mostEditedProjects: mostEditedProjects,
-            contributionGrid: contributionGrid
+            contributionGrid: contributionGrid,
+            favoriteModel: favoriteModel,
+            peakDay: peakDay,
+            averageTokensPerActiveDay: averageTokensPerActiveDay,
+            totalWindowDays: gridDays
         )
     }
 

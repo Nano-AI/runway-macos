@@ -488,6 +488,10 @@ public struct AggregatedUsageStats: Sendable, Equatable {
     public let mostUsedModels: [ModelBreakdown]
     public let mostEditedProjects: [ProjectActivityStat]
     public let contributionGrid: [ContributionCell]
+    public let favoriteModel: ModelBreakdown?
+    public let peakDay: ContributionCell?
+    public let averageTokensPerActiveDay: Int
+    public let totalWindowDays: Int
 
     public init(
         timeRange: StatsTimeRange,
@@ -504,7 +508,11 @@ public struct AggregatedUsageStats: Sendable, Equatable {
         mostUsedProvider: ProviderID?,
         mostUsedModels: [ModelBreakdown],
         mostEditedProjects: [ProjectActivityStat],
-        contributionGrid: [ContributionCell]
+        contributionGrid: [ContributionCell],
+        favoriteModel: ModelBreakdown? = nil,
+        peakDay: ContributionCell? = nil,
+        averageTokensPerActiveDay: Int = 0,
+        totalWindowDays: Int = 0
     ) {
         self.timeRange = timeRange
         self.providerFilter = providerFilter
@@ -521,6 +529,10 @@ public struct AggregatedUsageStats: Sendable, Equatable {
         self.mostUsedModels = mostUsedModels
         self.mostEditedProjects = mostEditedProjects
         self.contributionGrid = contributionGrid
+        self.favoriteModel = favoriteModel
+        self.peakDay = peakDay
+        self.averageTokensPerActiveDay = max(0, averageTokensPerActiveDay)
+        self.totalWindowDays = max(0, totalWindowDays)
     }
 }
 

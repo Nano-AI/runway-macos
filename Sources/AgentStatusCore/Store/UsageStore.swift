@@ -77,8 +77,57 @@ public final class UsageStore {
         activeAgentPollBox.cancel()
     }
 
+    /// Enabled provider snapshots sorted dynamically from most used -> least used.
     public var orderedSnapshots: [ProviderUsageSnapshot] {
-        settings.orderedEnabledProviders.map { snapshot(for: $0) }
+        let enabled = settings.orderedEnabledProviders.map { snapshot(for: $0) }
+        return enabled.sorted(by: Self.compareMostUsedFirst)
+    }
+
+    private static func compareMostUsedFirst(
+        _ lhs: ProviderUsageSnapshot,
+        _ rhs: ProviderUsageSnapshot
+    ) -> Bool {
+        let lhsPercent = lhs.headlineUsedPercent
+        let rhsPercent = rhs.headlineUsedPercent
+
+        // 1. Quota-bearing snapshots always sort before snapshots without quota data.
+        switch (lhsPercent, rhsPercent) {
+        case let (.some(lp), .some(rp)):
+            if lp != rp {
+                return lp > rp
+            }
+        case (.some, .none):
+            return true
+        case (.none, .some):
+            return false
+        case (.none, .none):
+            break
+        }
+
+        // 2. Tie-break by 7-day local tokens descending.
+        let lhsTokens = lhs.localStats?.totalTokensLast7Days ?? 0
+        let rhsTokens = rhs.localStats?.totalTokensLast7Days ?? 0
+        if lhsTokens != rhsTokens {
+            return lhsTokens > rhsTokens
+        }
+
+        // 3. Tie-break by 7-day local sessions descending.
+        let lhsSessions = lhs.localStats?.sessionsLast7Days ?? 0
+        let rhsSessions = rhs.localStats?.sessionsLast7Days ?? 0
+        if lhsSessions != rhsSessions {
+            return lhsSessions > rhsSessions
+        }
+
+        // 4. Final deterministic canonical ProviderID order.
+        return canonicalOrder(lhs.provider) < canonicalOrder(rhs.provider)
+    }
+
+    private static func canonicalOrder(_ provider: ProviderID) -> Int {
+        switch provider {
+        case .antigravity: 0
+        case .codex: 1
+        case .claude: 2
+        }
     }
 
     public func snapshot(for provider: ProviderID) -> ProviderUsageSnapshot {

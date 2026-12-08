@@ -125,6 +125,13 @@ struct UsageAnalyticsAggregatorTests {
         // Models ranked by totalTokens descending
         #expect(result.mostUsedModels.map(\.name) == ["Claude Opus 4", "GPT-5 Codex"])
 
+        // Claude Code /stats derived metrics
+        #expect(result.favoriteModel?.name == "Claude Opus 4")
+        #expect(result.totalWindowDays == 7)
+        #expect(result.averageTokensPerActiveDay == 3_500_000 / 5)
+        #expect(result.peakDay?.id == DailyActivityPoint.dateKey(for: day0, calendar: calendar))
+        #expect(result.peakDay?.totalTokens == 1_250_000)
+
         // Contribution grid intensity levels: today has max (1.25M -> level 4), day3/day4 inactive -> level 0
         let todayCell = result.contributionGrid.last
         #expect(todayCell?.totalTokens == 1_250_000)

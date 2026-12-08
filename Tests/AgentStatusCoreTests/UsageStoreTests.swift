@@ -155,7 +155,8 @@ struct UsageStoreTests {
         #expect(monitor.invocations == 1)
         #expect(store.activeAgents.totalRunning == 3)
         #expect(store.activeAgents.count(for: .antigravity) == 2)
-        #expect(store.orderedSnapshots.map(\.provider) == [.antigravity, .claude])
+        // Sorted most used -> least used (Claude 80% before Antigravity 25%)
+        #expect(store.orderedSnapshots.map(\.provider) == [.claude, .antigravity])
         #expect(store.snapshot(for: .antigravity).headlineUsedPercent == 25)
         #expect(store.snapshot(for: .claude).headlineUsedPercent == 80)
         #expect(store.lastUpdatedAt == fixedNow)
@@ -254,6 +255,104 @@ struct UsageStoreTests {
         await store.refresh(provider: .claude)
         #expect(store.snapshot(for: .claude).status == .unauthenticated(hint: ProviderID.claude.signInHint))
         #expect(store.overallHealth == .offline)
+    }
+
+    @Test("orderedSnapshots sorts dynamically from most used to least used with token/session tie-breakers")
+    @MainActor
+    func orderedSnapshotsSortsMostUsedFirst() {
+        let defaults = makeIsolatedDefaults()
+        let settings = AppSettings(userDefaults: defaults)
+        let fixedNow = Date(timeIntervalSince1970: 1_760_000_000)
+
+        let store = UsageStore(
+            settings: settings,
+            providers: [],
+            activeAgentMonitor: NoopActiveAgentMonitor(),
+            nowProvider: { fixedNow }
+        )
+
+        // Scenario 1: Distinct headline usage % -> highest % first, disconnected/no-quota last
+        store.injectSnapshotsForPreview([
+            ProviderUsageSnapshot(
+                provider: .antigravity,
+                status: .unauthenticated(hint: ProviderID.antigravity.signInHint),
+                source: .none,
+                localStats: LocalUsageStats(sessionsLast7Days: 99, totalTokensLast7Days: 9_000_000),
+                fetchedAt: fixedNow
+            ),
+            ProviderUsageSnapshot(
+                provider: .codex,
+                status: .healthy,
+                source: .liveAPI,
+                primaryWindow: UsageWindow(id: "x5", label: "5h", usedPercent: 45),
+                fetchedAt: fixedNow
+            ),
+            ProviderUsageSnapshot(
+                provider: .claude,
+                status: .critical,
+                source: .liveAPI,
+                primaryWindow: UsageWindow(id: "c5", label: "5h", usedPercent: 92),
+                fetchedAt: fixedNow
+            )
+        ], lastUpdatedAt: fixedNow)
+
+        #expect(store.orderedSnapshots.map(\.provider) == [.claude, .codex, .antigravity])
+
+        // Scenario 2: Equal headline usage % -> tie-break by 7d tokens desc, then 7d sessions desc
+        store.injectSnapshotsForPreview([
+            ProviderUsageSnapshot(
+                provider: .antigravity,
+                status: .healthy,
+                source: .liveCLI,
+                primaryWindow: UsageWindow(id: "a5", label: "5h", usedPercent: 50),
+                localStats: LocalUsageStats(sessionsLast7Days: 20, totalTokensLast7Days: 1_000_000),
+                fetchedAt: fixedNow
+            ),
+            ProviderUsageSnapshot(
+                provider: .codex,
+                status: .healthy,
+                source: .liveAPI,
+                primaryWindow: UsageWindow(id: "x5", label: "5h", usedPercent: 50),
+                localStats: LocalUsageStats(sessionsLast7Days: 5, totalTokensLast7Days: 3_000_000),
+                fetchedAt: fixedNow
+            ),
+            ProviderUsageSnapshot(
+                provider: .claude,
+                status: .healthy,
+                source: .liveAPI,
+                primaryWindow: UsageWindow(id: "c5", label: "5h", usedPercent: 50),
+                localStats: LocalUsageStats(sessionsLast7Days: 35, totalTokensLast7Days: 1_000_000),
+                fetchedAt: fixedNow
+            )
+        ], lastUpdatedAt: fixedNow)
+
+        #expect(store.orderedSnapshots.map(\.provider) == [.codex, .claude, .antigravity])
+
+        // Scenario 3: No quota windows -> sort by local 7d tokens desc, then 7d sessions desc
+        store.injectSnapshotsForPreview([
+            ProviderUsageSnapshot(
+                provider: .antigravity,
+                status: .unavailable(reason: "offline"),
+                source: .localLogs,
+                localStats: LocalUsageStats(sessionsLast7Days: 12, totalTokensLast7Days: 200_000),
+                fetchedAt: fixedNow
+            ),
+            ProviderUsageSnapshot(
+                provider: .codex,
+                status: .unavailable(reason: "offline"),
+                source: .none,
+                fetchedAt: fixedNow
+            ),
+            ProviderUsageSnapshot(
+                provider: .claude,
+                status: .unavailable(reason: "offline"),
+                source: .localLogs,
+                localStats: LocalUsageStats(sessionsLast7Days: 4, totalTokensLast7Days: 800_000),
+                fetchedAt: fixedNow
+            )
+        ], lastUpdatedAt: fixedNow)
+
+        #expect(store.orderedSnapshots.map(\.provider) == [.claude, .antigravity, .codex])
     }
 
     @Test("injectSnapshotsForPreview populates store, activeAgents, and aggregatedStats cleanly")
