@@ -213,7 +213,7 @@ struct CodexProviderTests {
         #expect(snapshot.provider == .codex)
         #expect(snapshot.source == .liveAPI)
         #expect(snapshot.status == .healthy)
-        #expect(snapshot.planName == "Pro")
+        #expect(snapshot.planName == "Pro (20x)")
         #expect(snapshot.accountIdentifier == "dev@openai.com")
 
         let primary = try #require(snapshot.primaryWindow)
@@ -483,7 +483,7 @@ struct CodexProviderTests {
 
         #expect(snapshot.source == .localLogs)
         #expect(snapshot.status == .healthy)
-        #expect(snapshot.planName == "Pro")
+        #expect(snapshot.planName == "Pro (20x)")
         #expect(snapshot.primaryWindow?.label == "5-Hour Session")
         #expect(snapshot.primaryWindow?.usedPercent == 64.5)
         #expect(snapshot.primaryWindow?.windowDurationSeconds == 18_000)
@@ -885,7 +885,7 @@ struct CodexProviderTests {
         #expect(CodexProvider.formatPlanName("pro_lite") == "Pro (5x)")
         #expect(CodexProvider.formatPlanName("pro-lite") == "Pro (5x)")
         #expect(CodexProvider.formatPlanName("PROLITE") == "Pro (5x)")
-        #expect(CodexProvider.formatPlanName("pro") == "Pro")
+        #expect(CodexProvider.formatPlanName("pro") == "Pro (20x)")
         #expect(CodexProvider.formatPlanName("plus") == "Plus")
         #expect(CodexProvider.formatPlanName("team") == "Team")
         #expect(CodexProvider.formatPlanName("enterprise") == "Enterprise")

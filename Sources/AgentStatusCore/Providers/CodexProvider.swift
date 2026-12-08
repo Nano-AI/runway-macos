@@ -916,7 +916,7 @@ public final class CodexProvider: UsageProvider {
             return nil
         }
         switch trimmed.lowercased() {
-        case "pro": return "Pro"
+        case "pro": return "Pro (20x)" // $200 tier; "prolite" is the $100 5x tier
         case "plus": return "Plus"
         case "free": return "Free"
         case "team": return "Team"
