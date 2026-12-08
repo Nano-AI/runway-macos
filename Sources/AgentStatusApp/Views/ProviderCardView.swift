@@ -210,14 +210,17 @@ struct ProviderCardView: View {
     private var quotaMetersBody: some View {
         VStack(alignment: .leading, spacing: 7) {
             if let primary = snapshot.primaryWindow {
-                VStack(alignment: .leading, spacing: 4) {
+                let primaryForecast = primary.weeklyRunwayForecast(now: now)
+                VStack(alignment: .leading, spacing: 3.5) {
                     UsageProgressBar(
                         usedPercent: primary.usedPercent,
                         displayMode: percentageMode,
                         isLimitReached: primary.isLimitReached,
                         height: 5.5,
-                        dimmed: snapshot.status.isStale
+                        dimmed: snapshot.status.isStale,
+                        paceMarkerFraction: primaryForecast?.elapsedFraction
                     )
+                    .help(paceTooltip(for: primaryForecast))
 
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(primary.label)
@@ -234,18 +237,25 @@ struct ProviderCardView: View {
                                 .lineLimit(1)
                         }
                     }
+
+                    if let primaryForecast {
+                        runwayForecastRow(primaryForecast)
+                    }
                 }
             }
 
             if let secondary = snapshot.secondaryWindow {
-                VStack(alignment: .leading, spacing: 3.5) {
+                let secondaryForecast = secondary.weeklyRunwayForecast(now: now)
+                VStack(alignment: .leading, spacing: 3) {
                     UsageProgressBar(
                         usedPercent: secondary.usedPercent,
                         displayMode: percentageMode,
                         isLimitReached: secondary.isLimitReached,
                         height: 4,
-                        dimmed: snapshot.status.isStale
+                        dimmed: snapshot.status.isStale,
+                        paceMarkerFraction: secondaryForecast?.elapsedFraction
                     )
+                    .help(paceTooltip(for: secondaryForecast))
 
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text("\(secondary.label) · \(UsageFormatters.formatPercent(usedPercent: secondary.usedPercent, mode: percentageMode))")
@@ -262,13 +272,99 @@ struct ProviderCardView: View {
                                 .lineLimit(1)
                         }
                     }
+
+                    if let secondaryForecast {
+                        runwayForecastRow(secondaryForecast)
+                    }
                 }
+            }
+
+            if let stats = snapshot.localStats, hasDailyOrWeeklyLocalActivity(stats) {
+                dailyVsWeeklyRow(stats: stats)
             }
 
             if case .stale(let reason) = snapshot.status {
                 staleInlineBanner(reason: reason)
             }
         }
+    }
+
+    private func runwayForecastRow(_ forecast: WeeklyRunwayForecast) -> some View {
+        let text = UsageFormatters.formatRunwayForecast(forecast)
+        let color = runwayPaceColor(forecast.pace)
+
+        return HStack(spacing: 4) {
+            if forecast.pace == .burningHot || forecast.pace == .exhausted {
+                Image(systemName: "flame.fill")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(color)
+            }
+            Text(text)
+                .font(.system(size: 10, weight: (forecast.pace == .burningHot || forecast.pace == .exhausted) ? .medium : .regular).monospacedDigit())
+                .foregroundStyle(color)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+        }
+        .help(paceTooltip(for: forecast))
+    }
+
+    private func runwayPaceColor(_ pace: RunwayPace) -> Color {
+        switch pace {
+        case .exhausted:
+            return colorScheme == .dark
+                ? Color(red: 1.0, green: 0.43, blue: 0.41)
+                : Color(red: 0.76, green: 0.14, blue: 0.14)
+        case .burningHot:
+            return colorScheme == .dark
+                ? Color(red: 0.98, green: 0.70, blue: 0.25)
+                : Color(red: 0.72, green: 0.41, blue: 0.03)
+        case .onPace:
+            return .secondary
+        case .underPace:
+            return .secondary.opacity(0.85)
+        }
+    }
+
+    private func paceTooltip(for forecast: WeeklyRunwayForecast?) -> String {
+        guard let forecast else { return "" }
+        let elapsedPct = Int((forecast.elapsedFraction * 100.0).rounded())
+        return "Vertical tick marks \(elapsedPct)% elapsed in this cycle. Usage past the tick is burning faster than linear weekly pace."
+    }
+
+    private func hasDailyOrWeeklyLocalActivity(_ stats: LocalUsageStats) -> Bool {
+        stats.totalTokensToday > 0
+            || stats.totalTokensLast7Days > 0
+            || stats.sessionsToday > 0
+            || stats.sessionsLast7Days > 0
+    }
+
+    private func dailyVsWeeklyRow(stats: LocalUsageStats) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            if stats.totalTokensToday > 0 || stats.totalTokensLast7Days > 0 {
+                let todayTok = UsageFormatters.formatTokenCount(stats.totalTokensToday, lowercaseUnit: true)
+                let weekTok = UsageFormatters.formatTokenCount(stats.totalTokensLast7Days, lowercaseUnit: true)
+                Text("Today \(todayTok) · 7d \(weekTok) tokens")
+                    .font(.system(size: 10, weight: .regular).monospacedDigit())
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                if stats.sessionsToday > 0 || stats.sessionsLast7Days > 0 {
+                    Text("\(stats.sessionsToday) / \(stats.sessionsLast7Days) sess")
+                        .font(.system(size: 10, weight: .regular).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+            } else {
+                Text("Today \(stats.sessionsToday) · 7d \(stats.sessionsLast7Days) sessions")
+                    .font(.system(size: 10, weight: .regular).monospacedDigit())
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+            }
+        }
+        .padding(.top, 1)
     }
 
     private func staleInlineBanner(reason: String) -> some View {

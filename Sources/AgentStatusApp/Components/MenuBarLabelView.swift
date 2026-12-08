@@ -19,15 +19,11 @@ struct MenuBarLabelView: View {
                 .renderingMode(.template)
 
             case .compactPercentages:
-                HStack(spacing: 4) {
-                    Image(nsImage: MenuBarGaugeRenderer.renderMinimalGlyph())
-                        .renderingMode(.template)
-                    Text(UsageFormatters.compactMenuBarText(
-                        snapshots: snapshots,
-                        mode: percentageMode
-                    ))
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
-                }
+                Image(nsImage: MenuBarGaugeRenderer.renderCompactLogoStrip(
+                    snapshots: snapshots,
+                    mode: percentageMode
+                ))
+                .renderingMode(.original)
 
             case .iconOnly:
                 Image(nsImage: MenuBarGaugeRenderer.renderMinimalGlyph())
@@ -44,9 +40,103 @@ struct MenuBarLabelView: View {
     }
 }
 
-/// Renders crisp `@2x` macOS template `NSImage` glyphs for the status bar so macOS
-/// automatically handles light/dark menu bars, wallpaper tinting, and inactive displays.
+/// Renders crisp `@2x` macOS status-bar `NSImage` assets:
+/// - Template gauges (`iconAndBars`, `iconOnly`) for automatic system tinting.
+/// - Full-color official 3-logo + adaptive `NSColor.labelColor` monospaced percentage strip
+///   (`compactPercentages`) so SwiftUI `MenuBarExtra` renders all 3 logos cleanly in a single image.
 enum MenuBarGaugeRenderer {
+    /// Renders `[Logo] 92%  [Logo] 78%  [Logo] 34%` into a single full-color `NSImage`
+    /// (`isTemplate = false`) whose text uses `NSColor.labelColor` so it adapts cleanly
+    /// to both Light and Dark macOS menu bars.
+    @MainActor
+    static func renderCompactLogoStrip(
+        snapshots: [ProviderUsageSnapshot],
+        mode: PercentageDisplayMode
+    ) -> NSImage {
+        let items: [(logo: NSImage?, fallbackGlyph: String, text: String)] = snapshots.map { snapshot in
+            let text: String
+            if let used = snapshot.headlineUsedPercent {
+                let pct = Int(UsageFormatters.displayPercent(usedPercent: used, mode: mode).rounded())
+                text = "\(pct)%"
+            } else {
+                text = "–"
+            }
+            return (
+                logo: ProviderLogoLoader.image(for: snapshot.provider),
+                fallbackGlyph: snapshot.provider.compactGlyph,
+                text: text
+            )
+        }
+
+        guard !items.isEmpty else {
+            return renderMinimalGlyph()
+        }
+
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        let iconSize: CGFloat = 14.0
+        let iconToTextGap: CGFloat = 3.0
+        let groupGap: CGFloat = 7.0
+        let horizontalPad: CGFloat = 1.0
+        let height: CGFloat = 18.0
+
+        let measureAttrs: [NSAttributedString.Key: Any] = [.font: font]
+        let textSizes: [NSSize] = items.map { item in
+            let label = item.logo == nil ? "\(item.fallbackGlyph) \(item.text)" : item.text
+            return (label as NSString).size(withAttributes: measureAttrs)
+        }
+
+        var totalWidth: CGFloat = horizontalPad * 2
+        for (index, item) in items.enumerated() {
+            if item.logo != nil {
+                totalWidth += iconSize + iconToTextGap
+            }
+            totalWidth += ceil(textSizes[index].width)
+            if index < items.count - 1 {
+                totalWidth += groupGap
+            }
+        }
+
+        let canvasSize = NSSize(width: max(18, ceil(totalWidth)), height: height)
+        let image = NSImage(size: canvasSize, flipped: false) { rect in
+            // Resolve text color dynamically against the active menu bar NSAppearance.
+            let textColor = NSColor.labelColor
+            let drawAttrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: textColor
+            ]
+
+            var cursorX = horizontalPad
+            for (index, item) in items.enumerated() {
+                if let logo = item.logo {
+                    let iconY = floor((rect.height - iconSize) / 2.0)
+                    let iconRect = NSRect(x: cursorX, y: iconY, width: iconSize, height: iconSize)
+                    NSGraphicsContext.current?.imageInterpolation = .high
+                    logo.draw(
+                        in: iconRect,
+                        from: .zero,
+                        operation: .sourceOver,
+                        fraction: 1.0
+                    )
+                    cursorX += iconSize + iconToTextGap
+                }
+
+                let label = item.logo == nil ? "\(item.fallbackGlyph) \(item.text)" : item.text
+                let textSize = textSizes[index]
+                let textY = floor((rect.height - textSize.height) / 2.0)
+                (label as NSString).draw(at: NSPoint(x: cursorX, y: textY), withAttributes: drawAttrs)
+                cursorX += ceil(textSize.width)
+
+                if index < items.count - 1 {
+                    cursorX += groupGap
+                }
+            }
+            return true
+        }
+
+        image.isTemplate = false
+        return image
+    }
+
     static func renderThreeBarGauge(
         snapshots: [ProviderUsageSnapshot],
         mode: PercentageDisplayMode
@@ -94,7 +184,6 @@ enum MenuBarGaugeRenderer {
                         fillPath.fill()
                     }
                 } else {
-                    // Subtle base dot indicating an unauthenticated or unavailable provider slot.
                     let dotRect = NSRect(x: x + 0.75, y: startY + 0.75, width: 2.0, height: 2.0)
                     let dotPath = NSBezierPath(ovalIn: dotRect)
                     NSColor.black.withAlphaComponent(0.55).setFill()

@@ -130,7 +130,7 @@ enum PreviewSnapshotRenderer {
             activeAgents: PreviewDataFactory.activeAgents(now: referenceDate),
             lastUpdatedAt: referenceDate
         )
-        store.statsTimeRange = .allTime
+        store.statsTimeRange = .oneEightyDays
         store.statsProviderFilter = .all
 
         var failures = 0
@@ -225,7 +225,123 @@ enum PreviewSnapshotRenderer {
             to: dirURL.appendingPathComponent("settings-dark.png")
         )
 
+        // 5. Standalone Share Card PNG (`@2x` `1160px` wide obsidian export)
+        if let sharePNG = StatsShareCardExporter.renderPNG(
+            stats: store.aggregatedStats,
+            activeProviders: settings.orderedEnabledProviders
+        ) {
+            let shareURL = dirURL.appendingPathComponent("stats-share-card.png")
+            do {
+                try sharePNG.write(to: shareURL)
+                print("Rendered: \(shareURL.path) (\(sharePNG.count) bytes)")
+            } catch {
+                fputs("Failed to write \(shareURL.path): \(error.localizedDescription)\n", stderr)
+                failures += 1
+            }
+        } else {
+            fputs("Failed to render stats-share-card.png\n", stderr)
+            failures += 1
+        }
+
+        // 6. Compact 3-Icon Menu Bar Strip Previews (Light & Dark Menu Bars)
+        failures += writeMenuBarPreview(
+            snapshots: store.orderedSnapshots,
+            mode: settings.percentageDisplayMode,
+            colorScheme: .dark,
+            to: dirURL.appendingPathComponent("menubar-compact-dark.png")
+        )
+        failures += writeMenuBarPreview(
+            snapshots: store.orderedSnapshots,
+            mode: settings.percentageDisplayMode,
+            colorScheme: .light,
+            to: dirURL.appendingPathComponent("menubar-compact-light.png")
+        )
+
         return failures == 0 ? 0 : 1
+    }
+
+    private static func writeMenuBarPreview(
+        snapshots: [ProviderUsageSnapshot],
+        mode: PercentageDisplayMode,
+        colorScheme: ColorScheme,
+        to url: URL
+    ) -> Int {
+        let stripView = MenuBarLabelView(
+            snapshots: snapshots,
+            displayMode: .compactPercentages,
+            percentageMode: mode,
+            overallHealth: .live
+        )
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(
+            colorScheme == .dark
+                ? Color(red: 0.14, green: 0.145, blue: 0.16)
+                : Color(red: 0.92, green: 0.93, blue: 0.95)
+        )
+        .clipShape(.rect(cornerRadius: 6))
+        .padding(6)
+        .background(
+            colorScheme == .dark
+                ? Color(red: 0.07, green: 0.075, blue: 0.085)
+                : Color(red: 0.84, green: 0.85, blue: 0.88)
+        )
+        .environment(\.colorScheme, colorScheme)
+
+        let hostingView = NSHostingView(rootView: stripView)
+        let appearanceName: NSAppearance.Name = colorScheme == .dark ? .darkAqua : .aqua
+        let appearance = NSAppearance(named: appearanceName)
+        hostingView.appearance = appearance
+
+        let fittingSize = hostingView.fittingSize
+        let width = max(1, ceil(fittingSize.width))
+        let height = max(1, ceil(fittingSize.height))
+        let bounds = NSRect(x: 0, y: 0, width: width, height: height)
+        hostingView.frame = bounds
+
+        let window = NSWindow(
+            contentRect: bounds,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.appearance = appearance
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.contentView = hostingView
+        hostingView.layoutSubtreeIfNeeded()
+
+        let scale = 2
+        let pixelWidth = Int(width) * scale
+        let pixelHeight = Int(height) * scale
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pixelWidth,
+            pixelsHigh: pixelHeight,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            return 1
+        }
+        rep.size = NSSize(width: width, height: height)
+        hostingView.cacheDisplay(in: bounds, to: rep)
+
+        guard let pngData = rep.representation(using: .png, properties: [:]) else {
+            return 1
+        }
+        do {
+            try pngData.write(to: url)
+            print("Rendered: \(url.path) (\(pixelWidth)x\(pixelHeight))")
+            return 0
+        } catch {
+            fputs("Failed to write \(url.path): \(error.localizedDescription)\n", stderr)
+            return 1
+        }
     }
 
     private static func writePopover<V: View>(

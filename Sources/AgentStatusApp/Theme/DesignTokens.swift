@@ -78,30 +78,49 @@ enum DesignTokens {
             : Color(red: 0.11, green: 0.59, blue: 0.31)
     }
 
-    /// Cohesive GitHub / Claude-Code-inspired emerald ramp for the contribution heatmap.
-    static func heatmapColor(level: Int, colorScheme: ColorScheme) -> Color {
-        switch (max(0, min(4, level)), colorScheme) {
-        case (0, .dark):
-            Color.white.opacity(0.065)
-        case (0, _):
-            Color.black.opacity(0.055)
+    /// Signature Claude Code `/stats` warm terracotta-coral accent.
+    static func claudeCoralAccent(colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark
+            ? Color(red: 0.871, green: 0.451, blue: 0.337) // #DE7356
+            : Color(red: 0.761, green: 0.337, blue: 0.227) // #C2563A
+    }
+
+    /// 4-level terracotta-coral intensity ramp matching Claude Code `/stats` heatmap bars.
+    static func claudeHeatmapColor(level: Int, colorScheme: ColorScheme) -> Color {
+        switch (max(1, min(4, level)), colorScheme) {
         case (1, .dark):
-            Color(red: 0.10, green: 0.31, blue: 0.20)
+            Color(red: 0.310, green: 0.192, blue: 0.157) // #4F3128
         case (1, _):
-            Color(red: 0.75, green: 0.91, blue: 0.81)
+            Color(red: 0.945, green: 0.816, blue: 0.773) // #F1D0C5
         case (2, .dark):
-            Color(red: 0.13, green: 0.48, blue: 0.29)
+            Color(red: 0.506, green: 0.290, blue: 0.227) // #814A3A
         case (2, _):
-            Color(red: 0.44, green: 0.78, blue: 0.57)
+            Color(red: 0.902, green: 0.651, blue: 0.573) // #E6A692
         case (3, .dark):
-            Color(red: 0.18, green: 0.67, blue: 0.40)
+            Color(red: 0.698, green: 0.376, blue: 0.286) // #B26049
         case (3, _):
-            Color(red: 0.19, green: 0.63, blue: 0.37)
+            Color(red: 0.855, green: 0.486, blue: 0.380) // #DA7C61
         case (_, .dark):
-            Color(red: 0.27, green: 0.84, blue: 0.51)
+            Color(red: 0.871, green: 0.451, blue: 0.337) // #DE7356
         default:
-            Color(red: 0.09, green: 0.47, blue: 0.25)
+            Color(red: 0.761, green: 0.337, blue: 0.227) // #C2563A
         }
+    }
+
+    /// Matte obsidian card surface for the signature `/stats` panel.
+    static func claudeStatsCardFill(colorScheme: ColorScheme, reduceTransparency: Bool) -> Color {
+        if colorScheme == .dark {
+            return Color(red: 0.102, green: 0.102, blue: 0.102) // #1A1A1A
+        }
+        return reduceTransparency
+            ? Color.white
+            : Color.white.opacity(0.92)
+    }
+
+    static func emptyDotColor(colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark
+            ? Color.white.opacity(0.28)
+            : Color.black.opacity(0.20)
     }
 
     static func sourceColor(for source: DataSourceKind, isStale: Bool, colorScheme: ColorScheme = .light) -> Color {

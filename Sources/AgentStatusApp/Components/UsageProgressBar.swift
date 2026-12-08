@@ -7,6 +7,7 @@ struct UsageProgressBar: View {
     let isLimitReached: Bool
     let height: CGFloat
     let dimmed: Bool
+    let paceMarkerFraction: Double?
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -17,13 +18,15 @@ struct UsageProgressBar: View {
         displayMode: PercentageDisplayMode,
         isLimitReached: Bool = false,
         height: CGFloat = 5,
-        dimmed: Bool = false
+        dimmed: Bool = false,
+        paceMarkerFraction: Double? = nil
     ) {
         self.usedPercent = usedPercent
         self.displayMode = displayMode
         self.isLimitReached = isLimitReached
         self.height = height
         self.dimmed = dimmed
+        self.paceMarkerFraction = paceMarkerFraction
     }
 
     private var displayedFraction: CGFloat {
@@ -39,7 +42,21 @@ struct UsageProgressBar: View {
         )
     }
 
+    private var resolvedPaceMarkerFraction: CGFloat? {
+        guard let raw = paceMarkerFraction else { return nil }
+        let clamped = max(0.0, min(1.0, raw))
+        switch displayMode {
+        case .used:
+            return CGFloat(clamped)
+        case .remaining:
+            return CGFloat(1.0 - clamped)
+        }
+    }
+
     var body: some View {
+        let markerOverhang: CGFloat = paceMarkerFraction != nil ? 2.5 : 0
+        let containerHeight = height + markerOverhang
+
         GeometryReader { proxy in
             let totalWidth = max(0, proxy.size.width)
             let rawFill = totalWidth * displayedFraction
@@ -50,19 +67,35 @@ struct UsageProgressBar: View {
             ZStack(alignment: .leading) {
                 Capsule(style: .continuous)
                     .fill(DesignTokens.meterTrackFill(colorScheme: colorScheme, contrast: contrast))
+                    .frame(height: height)
 
                 if fillWidth > 0 {
                     Capsule(style: .continuous)
                         .fill(fillColor.opacity(dimmed ? 0.58 : 1.0))
-                        .frame(width: fillWidth)
+                        .frame(width: fillWidth, height: height)
                         .animation(
                             DesignTokens.animation(DesignTokens.meterSpring, reduceMotion: reduceMotion),
                             value: displayedFraction
                         )
                 }
+
+                if let markerRatio = resolvedPaceMarkerFraction, totalWidth > 6 {
+                    let markerX = min(totalWidth - 1.5, max(1.5, totalWidth * markerRatio))
+                    let tickHeight = height + 2.5
+                    ZStack {
+                        Capsule(style: .continuous)
+                            .fill(colorScheme == .dark ? Color.black.opacity(0.65) : Color.white.opacity(0.88))
+                            .frame(width: 3.0, height: tickHeight + 1.0)
+                        Capsule(style: .continuous)
+                            .fill(colorScheme == .dark ? Color.white.opacity(0.92) : Color.black.opacity(0.78))
+                            .frame(width: 1.5, height: tickHeight)
+                    }
+                    .position(x: markerX, y: containerHeight / 2.0)
+                }
             }
+            .frame(height: containerHeight, alignment: .center)
         }
-        .frame(height: height)
+        .frame(height: containerHeight)
         .accessibilityHidden(true)
     }
 }
