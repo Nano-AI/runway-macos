@@ -526,7 +526,7 @@ struct CodexProviderTests {
 
         #expect(snapshot.source == .localLogs)
         #expect(snapshot.status == .warning)
-        #expect(snapshot.planName == "Pro Lite")
+        #expect(snapshot.planName == "Pro (5x)")
         #expect(snapshot.primaryWindow?.label == "7-Day Weekly")
         #expect(snapshot.primaryWindow?.usedPercent == 82.0)
         #expect(snapshot.primaryWindow?.windowDurationSeconds == 604_800)
@@ -601,9 +601,9 @@ struct CodexProviderTests {
         {"timestamp":"\(t2c)","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":2000,"cached_input_tokens":1000,"output_tokens":500,"reasoning_output_tokens":100,"total_tokens":2500}}}}
         """
 
-        // File 3 (95 days ago — outside 90d history window, excluded from both 7d and dailyActivity)
-        let ninetyFiveDaysAgo = fixedNow.addingTimeInterval(-95 * 86_400)
-        let t3 = isoTimestamp(ninetyFiveDaysAgo)
+        // File 3 (190 days ago — outside 180d history window, excluded from both 7d and dailyActivity)
+        let oneNinetyDaysAgo = fixedNow.addingTimeInterval(-190 * 86_400)
+        let t3 = isoTimestamp(oneNinetyDaysAgo)
         let file3 = """
         {"timestamp":"\(t3)","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":99999,"cached_input_tokens":0,"output_tokens":1,"reasoning_output_tokens":0,"total_tokens":100000}}}}
         """
@@ -612,7 +612,7 @@ struct CodexProviderTests {
             "/Users/testuser/.codex/auth.json": .init(data: Data(authJSON.utf8), modifiedAt: fixedNow),
             "/Users/testuser/.codex/sessions/2026/07/20/rollout-a.jsonl": .init(data: Data(file1.utf8), modifiedAt: fixedNow.addingTimeInterval(-1_700)),
             "/Users/testuser/.codex/sessions/2026/07/18/rollout-b.jsonl": .init(data: Data(file2.utf8), modifiedAt: twoDaysAgo),
-            "/Users/testuser/.codex/sessions/2026/04/16/rollout-old.jsonl": .init(data: Data(file3.utf8), modifiedAt: ninetyFiveDaysAgo)
+            "/Users/testuser/.codex/sessions/2026/01/11/rollout-old.jsonl": .init(data: Data(file3.utf8), modifiedAt: oneNinetyDaysAgo)
         ])
 
         let http = StubHTTPClient { _ in throw URLError(.badURL) }
@@ -715,8 +715,8 @@ struct CodexProviderTests {
         #expect(snapshot.source == .none)
     }
 
-    @Test("90-day scan populates dailyActivity buckets while keeping today and 7d totals strictly accurate")
-    func dailyActivityBucketsUpTo90DaysWhileKeeping7DayTotalsAccurate() async throws {
+    @Test("180-day scan populates dailyActivity buckets while keeping today and 7d totals strictly accurate")
+    func dailyActivityBucketsUpTo180DaysWhileKeeping7DayTotalsAccurate() async throws {
         let authJSON = """
         { "auth_mode": "apikey", "OPENAI_API_KEY": "sk-test" }
         """
@@ -727,9 +727,9 @@ struct CodexProviderTests {
         let threeDaysKey = DailyActivityPoint.dateKey(for: threeDaysAgo, calendar: calendar)
         let twentyDaysAgo = fixedNow.addingTimeInterval(-20 * 86_400)
         let twentyDaysKey = DailyActivityPoint.dateKey(for: twentyDaysAgo, calendar: calendar)
-        let sixtyFiveDaysAgo = fixedNow.addingTimeInterval(-65 * 86_400)
-        let sixtyFiveDaysKey = DailyActivityPoint.dateKey(for: sixtyFiveDaysAgo, calendar: calendar)
-        let hundredDaysAgo = fixedNow.addingTimeInterval(-100 * 86_400)
+        let oneFortyDaysAgo = fixedNow.addingTimeInterval(-140 * 86_400)
+        let oneFortyDaysKey = DailyActivityPoint.dateKey(for: oneFortyDaysAgo, calendar: calendar)
+        let twoHundredDaysAgo = fixedNow.addingTimeInterval(-200 * 86_400)
 
         // Two sessions on today -> should aggregate into 1 DailyActivityPoint with 2 sessions, 5000 tokens, 3 requests
         let todayA = """
@@ -745,7 +745,7 @@ struct CodexProviderTests {
         {"timestamp":"\(isoTimestamp(threeDaysAgo))","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":3200,"output_tokens":800,"total_tokens":4000}}}}
         """
 
-        // Session 20 days ago (outside 7d, inside 90d) — no timestamp field, relies on YYYY/MM/DD path fallback
+        // Session 20 days ago (outside 7d, inside 180d) — no timestamp field, relies on YYYY/MM/DD path fallback
         let twentyComps = calendar.dateComponents([.year, .month, .day], from: twentyDaysAgo)
         let twentyPath = String(
             format: "/Users/testuser/.codex/sessions/%04d/%02d/%02d/rollout-pathdate.jsonl",
@@ -756,14 +756,14 @@ struct CodexProviderTests {
         {"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":8000,"output_tokens":2000,"total_tokens":10000}}}}
         """
 
-        // Session 65 days ago (outside 30d, inside 90d)
-        let day65 = """
-        {"timestamp":"\(isoTimestamp(sixtyFiveDaysAgo))","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":4500,"output_tokens":500,"total_tokens":5000}}}}
+        // Session 140 days ago (outside 90d, inside 180d)
+        let day140 = """
+        {"timestamp":"\(isoTimestamp(oneFortyDaysAgo))","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":4500,"output_tokens":500,"total_tokens":5000}}}}
         """
 
-        // Session 100 days ago (outside 90d -> excluded completely)
-        let day100 = """
-        {"timestamp":"\(isoTimestamp(hundredDaysAgo))","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":90000,"output_tokens":10000,"total_tokens":100000}}}}
+        // Session 200 days ago (outside 180d -> excluded completely)
+        let day200 = """
+        {"timestamp":"\(isoTimestamp(twoHundredDaysAgo))","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":90000,"output_tokens":10000,"total_tokens":100000}}}}
         """
 
         let fs = InMemoryFileSystem(files: [
@@ -772,8 +772,8 @@ struct CodexProviderTests {
             "/Users/testuser/.codex/sessions/2026/07/20/rollout-today-b.jsonl": .init(data: Data(todayB.utf8), modifiedAt: fixedNow.addingTimeInterval(-600)),
             "/Users/testuser/.codex/sessions/2026/07/17/rollout-3d.jsonl": .init(data: Data(day3.utf8), modifiedAt: threeDaysAgo),
             twentyPath: .init(data: Data(day20.utf8), modifiedAt: twentyDaysAgo),
-            "/Users/testuser/.codex/sessions/2026/05/16/rollout-65d.jsonl": .init(data: Data(day65.utf8), modifiedAt: sixtyFiveDaysAgo),
-            "/Users/testuser/.codex/sessions/2026/04/11/rollout-100d.jsonl": .init(data: Data(day100.utf8), modifiedAt: hundredDaysAgo)
+            "/Users/testuser/.codex/sessions/2026/03/02/rollout-140d.jsonl": .init(data: Data(day140.utf8), modifiedAt: oneFortyDaysAgo),
+            "/Users/testuser/.codex/sessions/2026/01/01/rollout-200d.jsonl": .init(data: Data(day200.utf8), modifiedAt: twoHundredDaysAgo)
         ])
 
         let http = StubHTTPClient { _ in throw URLError(.badURL) }
@@ -785,11 +785,11 @@ struct CodexProviderTests {
         #expect(stats.sessionsToday == 2)
         #expect(stats.sessionsLast7Days == 3)
         #expect(stats.totalTokensToday == 5_000)      // 3000 + 2000 (deduplicated)
-        #expect(stats.totalTokensLast7Days == 9_000)  // 5000 + 4000 (excludes 20d, 65d, 100d)
+        #expect(stats.totalTokensLast7Days == 9_000)  // 5000 + 4000 (excludes 20d, 140d, 200d)
         #expect(stats.inputTokensLast7Days == 7_300)  // 2500 + 1600 + 3200
         #expect(stats.outputTokensLast7Days == 1_700) // 500 + 400 + 800
 
-        // 90-day dailyActivity includes 4 distinct active days (excludes 100d)
+        // 180-day dailyActivity includes 4 distinct active days (excludes 200d)
         #expect(stats.dailyActivity.count == 4)
         let byKey = Dictionary(uniqueKeysWithValues: stats.dailyActivity.map { ($0.id, $0) })
 
@@ -808,9 +808,9 @@ struct CodexProviderTests {
         #expect(twentyDayPoint.sessions == 1)
         #expect(twentyDayPoint.tokens == 10_000)
 
-        let sixtyFiveDayPoint = try #require(byKey[sixtyFiveDaysKey])
-        #expect(sixtyFiveDayPoint.sessions == 1)
-        #expect(sixtyFiveDayPoint.tokens == 5_000)
+        let oneFortyDayPoint = try #require(byKey[oneFortyDaysKey])
+        #expect(oneFortyDayPoint.sessions == 1)
+        #expect(oneFortyDayPoint.tokens == 5_000)
 
         // Chronological order ascending
         let dates = stats.dailyActivity.map(\.date)
@@ -877,5 +877,129 @@ struct CodexProviderTests {
         #expect(stats.topProjects[1].tokens == 11_000)
         #expect(stats.topProjects.contains(where: { $0.name == "proj-1" }) == false)
         #expect(stats.topProjects.contains(where: { $0.name == "proj-2" }) == false)
+    }
+
+    @Test("Plan name formatting maps prolite variants to Pro (5x) and humanizes unknown slugs")
+    func planNameFormattingMapsProLiteToPro5x() async throws {
+        #expect(CodexProvider.formatPlanName("prolite") == "Pro (5x)")
+        #expect(CodexProvider.formatPlanName("pro_lite") == "Pro (5x)")
+        #expect(CodexProvider.formatPlanName("pro-lite") == "Pro (5x)")
+        #expect(CodexProvider.formatPlanName("PROLITE") == "Pro (5x)")
+        #expect(CodexProvider.formatPlanName("pro") == "Pro")
+        #expect(CodexProvider.formatPlanName("plus") == "Plus")
+        #expect(CodexProvider.formatPlanName("team") == "Team")
+        #expect(CodexProvider.formatPlanName("enterprise") == "Enterprise")
+        #expect(CodexProvider.formatPlanName("edu") == "Edu")
+        #expect(CodexProvider.formatPlanName("free") == "Free")
+        #expect(CodexProvider.formatPlanName("go") == "Go")
+        #expect(CodexProvider.formatPlanName("custom_ultra_tier") == "Custom Ultra Tier")
+
+        // Also verify end-to-end live wham/usage payload with "prolite"
+        let authJSON = """
+        { "tokens": { "access_token": "tok_prolite" } }
+        """
+        let whamJSON = """
+        {
+          "email": "pro5x@openai.com",
+          "plan_type": "prolite",
+          "rate_limit": {
+            "allowed": true,
+            "limit_reached": false,
+            "primary_window": { "used_percent": 31, "limit_window_seconds": 18000 }
+          }
+        }
+        """
+        let fs = InMemoryFileSystem(files: [
+            "/Users/testuser/.codex/auth.json": .init(data: Data(authJSON.utf8), modifiedAt: fixedNow)
+        ])
+        let http = StubHTTPClient { request in
+            (Data(whamJSON.utf8), makeHTTPResponse(url: request.url!, statusCode: 200))
+        }
+        let provider = CodexProvider(httpClient: http, fileSystem: fs, environment: [:])
+        let snapshot = await provider.fetchSnapshot(now: fixedNow)
+        #expect(snapshot.planName == "Pro (5x)")
+    }
+
+    @Test("180-day scan populates longestSessionSeconds, hourlyActivity, and deduplicated all-time totals")
+    func longestSessionHourlyActivityAnd180DayAllTimeTotals() async throws {
+        let authJSON = """
+        { "auth_mode": "apikey", "OPENAI_API_KEY": "sk-test" }
+        """
+
+        let calendar = Calendar.current
+        // Build explicit local-calendar timestamps so hourlyActivity buckets are deterministic.
+        func localDate(daysOffset: Int, hour: Int, minute: Int = 0) -> Date {
+            var comps = calendar.dateComponents([.year, .month, .day], from: fixedNow)
+            comps.hour = hour
+            comps.minute = minute
+            comps.second = 0
+            let base = calendar.date(from: comps) ?? fixedNow
+            return calendar.date(byAdding: .day, value: daysOffset, to: base) ?? base
+        }
+
+        // Session 1 (today, 2h 15m span = 8100s, 3 token_count events at 14:xx and 16:xx; final usage: in=6000, cached=2000, cache_write=300, out=900)
+        let s1Start = localDate(daysOffset: 0, hour: 14, minute: 0)
+        let s1Mid = localDate(daysOffset: 0, hour: 14, minute: 30)
+        let s1End = localDate(daysOffset: 0, hour: 16, minute: 15)
+        let session1 = """
+        {"timestamp":"\(isoTimestamp(s1Start))","type":"session_meta","payload":{"cwd":"/Users/testuser/runway"}}
+        {"timestamp":"\(isoTimestamp(s1Start.addingTimeInterval(60)))","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":500,"cache_write_input_tokens":100,"output_tokens":200,"total_tokens":1200}}}}
+        {"timestamp":"\(isoTimestamp(s1Mid))","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":3500,"cached_input_tokens":1200,"cache_write_input_tokens":200,"output_tokens":500,"total_tokens":4000}}}}
+        {"timestamp":"\(isoTimestamp(s1End))","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":6000,"cached_input_tokens":2000,"cache_write_input_tokens":300,"output_tokens":900,"total_tokens":6900}}}}
+        """
+
+        // Session 2 (120 days ago, inside 180d, outside 7d: 5h 30m span = 19800s -> longest session!
+        // Two token_count events at 14:xx; final usage: in=10000, cached=4000, cache_write=500, out=1500)
+        let s2Start = localDate(daysOffset: -120, hour: 9, minute: 0)
+        let s2End = localDate(daysOffset: -120, hour: 14, minute: 30)
+        let session2 = """
+        {"timestamp":"\(isoTimestamp(s2Start))","type":"session_meta","payload":{"cwd":"/Users/testuser/runway"}}
+        {"timestamp":"\(isoTimestamp(s2End.addingTimeInterval(-600)))","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":4000,"cached_input_tokens":1000,"cache_write_input_tokens":100,"output_tokens":500,"total_tokens":4500}}}}
+        {"timestamp":"\(isoTimestamp(s2End))","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10000,"cached_input_tokens":4000,"cache_write_input_tokens":500,"output_tokens":1500,"total_tokens":11500}}}}
+        """
+
+        // Session 3 (10 days ago, corrupted bogus 120-day timestamp span inside a single file -> must NOT poison longestSessionSeconds!)
+        let s3BogusStart = localDate(daysOffset: -130, hour: 10, minute: 0)
+        let s3End = localDate(daysOffset: -10, hour: 10, minute: 0)
+        let session3 = """
+        {"timestamp":"\(isoTimestamp(s3BogusStart))","type":"session_meta","payload":{"cwd":"/Users/testuser/other"}}
+        {"timestamp":"\(isoTimestamp(s3End))","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":2000,"cached_input_tokens":500,"cache_write_input_tokens":0,"output_tokens":300,"total_tokens":2300}}}}
+        """
+
+        let fs = InMemoryFileSystem(files: [
+            "/Users/testuser/.codex/auth.json": .init(data: Data(authJSON.utf8), modifiedAt: fixedNow),
+            "/Users/testuser/.codex/sessions/2026/07/20/rollout-s1.jsonl": .init(data: Data(session1.utf8), modifiedAt: s1End),
+            "/Users/testuser/.codex/sessions/2026/03/22/rollout-s2.jsonl": .init(data: Data(session2.utf8), modifiedAt: s2End),
+            "/Users/testuser/.codex/sessions/2026/07/10/rollout-s3.jsonl": .init(data: Data(session3.utf8), modifiedAt: s3End)
+        ])
+
+        let http = StubHTTPClient { _ in throw URLError(.badURL) }
+        let provider = CodexProvider(httpClient: http, fileSystem: fs, environment: [:])
+        let snapshot = await provider.fetchSnapshot(now: fixedNow)
+
+        let stats = try #require(snapshot.localStats)
+
+        // 7-day counters strictly only reflect session 1
+        #expect(stats.sessionsLast7Days == 1)
+        #expect(stats.inputTokensLast7Days == 6_000)
+        #expect(stats.outputTokensLast7Days == 900)
+        #expect(stats.cachedTokensLast7Days == 2_000)
+        #expect(stats.cacheWriteTokensLast7Days == 300)
+
+        // 180-day all-time totals deduplicate cumulative events per file across all 3 sessions
+        #expect(stats.totalSessionsAllTime == 3)
+        #expect(stats.totalInputTokensAllTime == 18_000)     // 6000 + 10000 + 2000
+        #expect(stats.totalOutputTokensAllTime == 2_700)     // 900 + 1500 + 300
+        #expect(stats.totalCacheReadTokensAllTime == 6_500)  // 2000 + 4000 + 500
+        #expect(stats.totalCacheWriteTokensAllTime == 800)   // 300 + 500 + 0
+
+        // Longest realistic session is Session 2 (5h 30m = 19_800s); bogus 120-day span in Session 3 is ignored
+        let longest = try #require(stats.longestSessionSeconds)
+        #expect(abs(longest - 19_800) < 1.0)
+
+        // Hourly activity peaks at hour 14 (2 events in s1 + 2 events in s2 = 4)
+        #expect(stats.hourlyActivity[14] == 4)
+        #expect(stats.hourlyActivity[16] == 1)
+        #expect(stats.hourlyActivity[10] == 1)
     }
 }

@@ -12,13 +12,54 @@ public final class AntigravityProvider: UsageProvider {
     private let overrideCLIPathProvider: (@Sendable () -> String?)?
     private let homeDirectory: URL
     private let cliTimeout: TimeInterval
+    private let bootMetadataCache = BootMetadataCache()
 
-    private static let maxBrainDirectories = 200
-    private static let maxTranscriptFilesToParse = 80
+    private static let maxBrainDirectories = 300
+    private static let maxTranscriptFilesToParse = 100
     private static let maxTranscriptHeadBytes = 16_384
     private static let maxTranscriptTailBytes = 65_536
+    private static let maxBootLogTailBytes = 131_072
     private static let maxTopProjects = 10
-    private static let historyLookbackDays: TimeInterval = 90 * 86_400
+    private static let historyLookbackDays: TimeInterval = 180 * 86_400
+    private static let maxPlausibleSessionSeconds: TimeInterval = 30 * 86_400
+
+    private struct BootMetadata: Sendable, Equatable {
+        let planName: String?
+        let accountIdentifier: String?
+    }
+
+    /// Thread-safe once-per-boot cache for static subscription tier & account metadata.
+    private final class BootMetadataCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var hasProbedLocalFiles = false
+        private var cached = BootMetadata(planName: nil, accountIdentifier: nil)
+
+        func snapshot() -> (hasProbedLocalFiles: Bool, metadata: BootMetadata) {
+            lock.withLock { (hasProbedLocalFiles, cached) }
+        }
+
+        func storeLocalProbeResult(_ metadata: BootMetadata) {
+            lock.withLock {
+                hasProbedLocalFiles = true
+                cached = BootMetadata(
+                    planName: cached.planName ?? metadata.planName,
+                    accountIdentifier: cached.accountIdentifier ?? metadata.accountIdentifier
+                )
+            }
+        }
+
+        func mergeCLIResult(planName: String?, accountIdentifier: String?) -> BootMetadata {
+            lock.withLock {
+                if let planName, !planName.isEmpty {
+                    cached = BootMetadata(planName: planName, accountIdentifier: cached.accountIdentifier)
+                }
+                if let accountIdentifier, !accountIdentifier.isEmpty {
+                    cached = BootMetadata(planName: cached.planName, accountIdentifier: accountIdentifier)
+                }
+                return cached
+            }
+        }
+    }
 
     public init(
         processRunner: any ProcessRunning = FoundationProcessRunner(),
@@ -219,12 +260,17 @@ public final class AntigravityProvider: UsageProvider {
         let limitReached = (primaryWindow?.isLimitReached ?? false) || (secondaryWindow?.isLimitReached ?? false)
         let status = ProviderStatus.classify(usedPercent: headlineUsed, isLimitReached: limitReached)
 
+        let resolvedMetadata = resolveBootCachedMetadata(
+            cliPlanName: response.planName,
+            cliAccountIdentifier: response.accountIdentifier
+        )
+
         return ProviderUsageSnapshot(
             provider: .antigravity,
             status: status,
             source: .liveCLI,
-            planName: response.planName,
-            accountIdentifier: response.accountIdentifier,
+            planName: resolvedMetadata.planName,
+            accountIdentifier: resolvedMetadata.accountIdentifier,
             primaryWindow: primaryWindow,
             secondaryWindow: secondaryWindow,
             modelBreakdowns: breakdowns,
@@ -232,6 +278,229 @@ public final class AntigravityProvider: UsageProvider {
             localStats: localStats,
             fetchedAt: now
         )
+    }
+
+    // MARK: - Boot-Cached Plan/Tier Resolution (Once Per Session)
+
+    private func resolveBootCachedMetadata(
+        cliPlanName: String?,
+        cliAccountIdentifier: String?
+    ) -> BootMetadata {
+        let normalizedCLIPlan = cliPlanName.flatMap { Self.normalizePlanName($0) }
+        var merged = bootMetadataCache.mergeCLIResult(
+            planName: normalizedCLIPlan,
+            accountIdentifier: cliAccountIdentifier
+        )
+
+        if merged.planName != nil && merged.accountIdentifier != nil {
+            return merged
+        }
+
+        let state = bootMetadataCache.snapshot()
+        guard !state.hasProbedLocalFiles else {
+            return state.metadata
+        }
+
+        let probed = probeLocalAccountMetadata()
+        bootMetadataCache.storeLocalProbeResult(probed)
+        merged = bootMetadataCache.snapshot().metadata
+        return merged
+    }
+
+    private func probeLocalAccountMetadata() -> BootMetadata {
+        var foundPlan: String?
+        var foundAccount: String?
+
+        // 1. Check user settings files (`~/.gemini/antigravity-cli/settings.json`, `~/.gemini/antigravity/settings.json`)
+        let settingsCandidates = [
+            homeDirectory
+                .appendingPathComponent(".gemini", isDirectory: true)
+                .appendingPathComponent("antigravity-cli", isDirectory: true)
+                .appendingPathComponent("settings.json", isDirectory: false),
+            homeDirectory
+                .appendingPathComponent(".gemini", isDirectory: true)
+                .appendingPathComponent("antigravity", isDirectory: true)
+                .appendingPathComponent("settings.json", isDirectory: false)
+        ]
+
+        for url in settingsCandidates where fileSystem.fileExists(at: url) {
+            if let data = try? fileSystem.readData(at: url),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if foundPlan == nil, let raw = Self.extractPlanString(from: obj) {
+                    foundPlan = Self.normalizePlanName(raw)
+                }
+                if foundAccount == nil {
+                    foundAccount = Self.firstNonEmptyString(
+                        obj["email"],
+                        obj["account"],
+                        obj["account_email"],
+                        obj["accountEmail"]
+                    )
+                }
+            }
+        }
+
+        // 2. Check Antigravity desktop `language_server.log` and newest CLI log for `SetUserTier` / `applyAuthResult`
+        if foundPlan == nil || foundAccount == nil {
+            var logCandidates: [URL] = [
+                homeDirectory
+                    .appendingPathComponent("Library", isDirectory: true)
+                    .appendingPathComponent("Logs", isDirectory: true)
+                    .appendingPathComponent("Antigravity", isDirectory: true)
+                    .appendingPathComponent("language_server.log", isDirectory: false)
+            ]
+
+            let cliLogDir = homeDirectory
+                .appendingPathComponent(".gemini", isDirectory: true)
+                .appendingPathComponent("antigravity-cli", isDirectory: true)
+                .appendingPathComponent("log", isDirectory: true)
+            let recentCLILogs = fileSystem.listFiles(
+                under: cliLogDir,
+                matchingExtension: "log",
+                modifiedSince: nil,
+                maxFiles: 2
+            )
+            logCandidates.append(contentsOf: recentCLILogs)
+
+            for logURL in logCandidates where fileSystem.fileExists(at: logURL) {
+                guard let rawData = try? fileSystem.readData(at: logURL), !rawData.isEmpty else {
+                    continue
+                }
+                let tail = rawData.count > Self.maxBootLogTailBytes
+                    ? rawData.suffix(Self.maxBootLogTailBytes)
+                    : rawData
+                let parsed = Self.parseLogAccountMetadata(data: tail)
+                if foundPlan == nil { foundPlan = parsed.planName }
+                if foundAccount == nil { foundAccount = parsed.accountIdentifier }
+                if foundPlan != nil && foundAccount != nil {
+                    break
+                }
+            }
+        }
+
+        return BootMetadata(planName: foundPlan, accountIdentifier: foundAccount)
+    }
+
+    private static func parseLogAccountMetadata(data: Data) -> BootMetadata {
+        let text = String(decoding: data, as: UTF8.self)
+        var foundPlan: String?
+        var foundAccount: String?
+
+        // Scan newest lines first so the latest auth/tier event wins.
+        for rawLine in text.split(whereSeparator: \.isNewline).reversed() {
+            let line = String(rawLine)
+
+            if foundPlan == nil, line.contains("SetUserTier") {
+                let displayName = extractQuotedField(named: "tierDisplayName", in: line)
+                let userTier = extractQuotedField(named: "userTier", in: line)
+                if let candidate = firstNonEmptyString(displayName, userTier),
+                   let normalized = normalizePlanName(candidate) {
+                    foundPlan = normalized
+                }
+            }
+
+            if foundAccount == nil, let range = line.range(of: "applyAuthResult: email=") {
+                let remainder = line[range.upperBound...]
+                let email = remainder.prefix(while: { $0 != "," && $0 != " " && $0 != "\t" })
+                let trimmed = String(email).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty, trimmed.contains("@") {
+                    foundAccount = trimmed
+                }
+            }
+
+            if foundPlan != nil && foundAccount != nil {
+                break
+            }
+        }
+
+        return BootMetadata(planName: foundPlan, accountIdentifier: foundAccount)
+    }
+
+    private static func extractQuotedField(named fieldName: String, in line: String) -> String? {
+        guard let markerRange = line.range(of: "\(fieldName): \"") else { return nil }
+        let afterOpenQuote = line[markerRange.upperBound...]
+        guard let closeQuote = afterOpenQuote.firstIndex(of: "\"") else { return nil }
+        let value = String(afterOpenQuote[..<closeQuote]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+
+    static func normalizePlanName(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let lower = trimmed.lowercased()
+        let compact = lower
+            .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: "-", with: " ")
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+
+        if compact.contains("ultra") {
+            if compact.contains("20x") { return "AI Ultra (20x)" }
+            if compact.contains("5x") { return "AI Ultra (5x)" }
+            return "AI Ultra"
+        }
+
+        if compact == "g1 pro tier" || compact == "google ai pro" || compact == "ai pro" || compact == "pro" {
+            return "AI Pro"
+        }
+
+        if compact.contains("enterprise") {
+            return "Enterprise"
+        }
+        if compact.contains("team") || compact.contains("business") {
+            return "Team"
+        }
+        if compact == "g1 standard tier" || compact == "g1 free tier" || compact == "free" || compact == "free tier" || compact == "starter" || compact == "standard" {
+            return "Free"
+        }
+
+        return trimmed
+    }
+
+    private static func extractPlanString(from container: [String: Any]) -> String? {
+        // Prefer `userTier` / `user_tier` over legacy `planStatus.planInfo` (which can misreport Ultra as Pro).
+        for tierKey in ["userTier", "user_tier"] {
+            if let tierDict = container[tierKey] as? [String: Any],
+               let value = firstNonEmptyString(
+                   tierDict["name"],
+                   tierDict["displayName"],
+                   tierDict["display_name"],
+                   tierDict["id"],
+                   tierDict["tier"]
+               ) {
+                return value
+            }
+            if let tierStr = container[tierKey] as? String,
+               !tierStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return tierStr
+            }
+        }
+
+        if let direct = firstNonEmptyString(
+            container["subscription_tier"],
+            container["subscriptionTier"],
+            container["tier_display_name"],
+            container["tierDisplayName"],
+            container["plan"],
+            container["plan_name"],
+            container["planName"],
+            container["tier"]
+        ) {
+            return direct
+        }
+
+        if let planStatus = (container["planStatus"] ?? container["plan_status"]) as? [String: Any] {
+            if let planInfo = (planStatus["planInfo"] ?? planStatus["plan_info"]) as? [String: Any],
+               let infoName = firstNonEmptyString(planInfo["planName"], planInfo["plan_name"], planInfo["tier"]) {
+                return infoName
+            }
+            if let statusName = firstNonEmptyString(planStatus["planName"], planStatus["plan_name"], planStatus["tier"]) {
+                return statusName
+            }
+        }
+
+        return nil
     }
 
     private enum WindowRole {
@@ -418,15 +687,9 @@ public final class AntigravityProvider: UsageProvider {
             return nil
         }
 
-        let planName = firstNonEmptyString(
-            dataContainer["plan"],
-            dataContainer["plan_name"],
-            dataContainer["planName"],
-            dataContainer["tier"],
-            root["plan"],
-            root["plan_name"],
-            root["tier"]
-        )
+        let rawPlanName = extractPlanString(from: dataContainer)
+            ?? extractPlanString(from: root)
+        let planName = rawPlanName.flatMap { normalizePlanName($0) }
 
         let accountIdentifier = firstNonEmptyString(
             dataContainer["email"],
@@ -702,10 +965,10 @@ public final class AntigravityProvider: UsageProvider {
             .appendingPathComponent("brain", isDirectory: true)
 
         let sevenDaysAgo = now.addingTimeInterval(-7 * 86_400)
-        let ninetyDaysAgo = now.addingTimeInterval(-Self.historyLookbackDays)
+        let historyCutoff = now.addingTimeInterval(-Self.historyLookbackDays)
         let recentDirs = fileSystem.listDirectories(
             under: brainDir,
-            modifiedSince: ninetyDaysAgo,
+            modifiedSince: historyCutoff,
             maxDirectories: Self.maxBrainDirectories
         )
 
@@ -716,11 +979,19 @@ public final class AntigravityProvider: UsageProvider {
         let calendar = Calendar.current
         var sessionsToday = 0
         var sessionsLast7Days = 0
+        var sessionsAllTime = 0
         var totalTokensToday = 0
         var totalTokensLast7Days = 0
         var inputTokensLast7Days = 0
         var outputTokensLast7Days = 0
         var cachedTokensLast7Days = 0
+        var cacheWriteTokensLast7Days = 0
+        var inputTokensAllTime = 0
+        var outputTokensAllTime = 0
+        var cacheReadTokensAllTime = 0
+        var cacheWriteTokensAllTime = 0
+        var longestSessionSeconds: TimeInterval = 0
+        var hourlyActivity: [Int: Int] = [:]
         var lastActivityAt: Date?
         var perModelTotals: [String: ModelTokenTotals] = [:]
         var dailyBuckets: [String: DayBucket] = [:]
@@ -738,10 +1009,11 @@ public final class AntigravityProvider: UsageProvider {
                 : nil
 
             let activityDate = [dirMod, transcriptMod].compactMap { $0 }.max()
-            guard let activityDate, activityDate >= ninetyDaysAgo else {
+            guard let activityDate, activityDate >= historyCutoff else {
                 continue
             }
 
+            sessionsAllTime += 1
             if activityDate >= sevenDaysAgo {
                 sessionsLast7Days += 1
             }
@@ -765,8 +1037,10 @@ public final class AntigravityProvider: UsageProvider {
 
             var conversationTokens = 0
             var detectedProjectPath: String?
+            var recordedTranscriptHours = false
+            var sessionDuration: TimeInterval?
 
-            // Bounded scan of recent transcript.jsonl files for activity, tokens, models, and project attribution.
+            // Bounded scan of recent transcript.jsonl files for activity, tokens, models, duration, hours, and project attribution.
             if index < Self.maxTranscriptFilesToParse,
                fileSystem.fileExists(at: transcriptURL),
                let rawData = try? fileSystem.readData(at: transcriptURL),
@@ -775,6 +1049,9 @@ public final class AntigravityProvider: UsageProvider {
                     ? rawData.prefix(Self.maxTranscriptHeadBytes)
                     : rawData
                 detectedProjectPath = Self.extractProjectPath(from: headSlice, homeDirectory: homeDirectory)
+                let headEarliestTimestamp = rawData.count > Self.maxTranscriptTailBytes
+                    ? Self.extractEarliestTimestamp(from: headSlice)
+                    : nil
 
                 let tailSlice = rawData.count > Self.maxTranscriptTailBytes
                     ? rawData.suffix(Self.maxTranscriptTailBytes)
@@ -784,7 +1061,7 @@ public final class AntigravityProvider: UsageProvider {
                     fallbackDate: activityDate,
                     now: now,
                     sevenDaysAgo: sevenDaysAgo,
-                    ninetyDaysAgo: ninetyDaysAgo,
+                    historyCutoff: historyCutoff,
                     calendar: calendar
                 )
                 totalTokensToday += parsed.tokensToday
@@ -792,7 +1069,27 @@ public final class AntigravityProvider: UsageProvider {
                 inputTokensLast7Days += parsed.inputTokensLast7Days
                 outputTokensLast7Days += parsed.outputTokensLast7Days
                 cachedTokensLast7Days += parsed.cachedTokensLast7Days
+                cacheWriteTokensLast7Days += parsed.cacheWriteTokensLast7Days
+                inputTokensAllTime += parsed.inputTokensAllTime
+                outputTokensAllTime += parsed.outputTokensAllTime
+                cacheReadTokensAllTime += parsed.cacheReadTokensAllTime
+                cacheWriteTokensAllTime += parsed.cacheWriteTokensAllTime
                 conversationTokens = parsed.totalTokens
+
+                let earliestExplicit = [headEarliestTimestamp, parsed.earliestExplicitTimestamp].compactMap { $0 }.min()
+                if let earliest = earliestExplicit, let latest = parsed.latestExplicitTimestamp {
+                    let span = latest.timeIntervalSince(earliest)
+                    if span > 0 && span <= Self.maxPlausibleSessionSeconds {
+                        sessionDuration = span
+                    }
+                }
+
+                if !parsed.hourlyCounts.isEmpty {
+                    recordedTranscriptHours = true
+                    for (hour, count) in parsed.hourlyCounts where (0...23).contains(hour) && count > 0 {
+                        hourlyActivity[hour, default: 0] += count
+                    }
+                }
 
                 if let transcriptTimestamp = parsed.latestTimestamp {
                     if let existing = lastActivityAt {
@@ -805,9 +1102,7 @@ public final class AntigravityProvider: UsageProvider {
                 }
 
                 // Merge per-day token/request counts from transcript into dailyBuckets
-                if parsed.dailyTokens.isEmpty && parsed.dailyRequests.isEmpty {
-                    // Fallback: attribute any request activity on session day
-                } else {
+                if !parsed.dailyTokens.isEmpty || !parsed.dailyRequests.isEmpty {
                     for (dayKey, dayTokens) in parsed.dailyTokens {
                         let dayDate = parsed.dailyDates[dayKey] ?? sessionDayStart
                         var bucket = dailyBuckets[dayKey] ?? DayBucket(date: dayDate)
@@ -830,6 +1125,24 @@ public final class AntigravityProvider: UsageProvider {
                     current.reasoning += totals.reasoning
                     current.requests += totals.requests
                     perModelTotals[modelName] = current
+                }
+            }
+
+            if sessionDuration == nil,
+               let createdAt = (try? convDir.resourceValues(forKeys: [.creationDateKey]))?.creationDate {
+                let span = activityDate.timeIntervalSince(createdAt)
+                if span > 0 && span <= Self.maxPlausibleSessionSeconds {
+                    sessionDuration = span
+                }
+            }
+            if let duration = sessionDuration, duration > longestSessionSeconds {
+                longestSessionSeconds = duration
+            }
+
+            if !recordedTranscriptHours {
+                let fallbackHour = calendar.component(.hour, from: activityDate)
+                if (0...23).contains(fallbackHour) {
+                    hourlyActivity[fallbackHour, default: 0] += 1
                 }
             }
 
@@ -884,7 +1197,7 @@ public final class AntigravityProvider: UsageProvider {
                 )
             }
 
-        guard sessionsLast7Days > 0 || !dailyActivity.isEmpty || totalTokensLast7Days > 0 || lastActivityAt != nil else {
+        guard sessionsAllTime > 0 || !dailyActivity.isEmpty || totalTokensLast7Days > 0 || lastActivityAt != nil else {
             return LocalInspection(stats: nil, hasCLISettings: hasCLISettings)
         }
 
@@ -913,7 +1226,15 @@ public final class AntigravityProvider: UsageProvider {
             lastActivityAt: lastActivityAt,
             perModel: modelBreakdowns,
             dailyActivity: dailyActivity,
-            topProjects: topProjects
+            topProjects: topProjects,
+            cacheWriteTokensLast7Days: cacheWriteTokensLast7Days,
+            totalInputTokensAllTime: inputTokensAllTime > 0 ? inputTokensAllTime : nil,
+            totalOutputTokensAllTime: outputTokensAllTime > 0 ? outputTokensAllTime : nil,
+            totalCacheReadTokensAllTime: cacheReadTokensAllTime > 0 ? cacheReadTokensAllTime : nil,
+            totalCacheWriteTokensAllTime: cacheWriteTokensAllTime > 0 ? cacheWriteTokensAllTime : nil,
+            totalSessionsAllTime: sessionsAllTime > 0 ? sessionsAllTime : nil,
+            longestSessionSeconds: longestSessionSeconds > 0 ? longestSessionSeconds : nil,
+            hourlyActivity: hourlyActivity
         )
 
         return LocalInspection(stats: stats, hasCLISettings: hasCLISettings)
@@ -925,12 +1246,39 @@ public final class AntigravityProvider: UsageProvider {
         var inputTokensLast7Days: Int = 0
         var outputTokensLast7Days: Int = 0
         var cachedTokensLast7Days: Int = 0
+        var cacheWriteTokensLast7Days: Int = 0
+        var inputTokensAllTime: Int = 0
+        var outputTokensAllTime: Int = 0
+        var cacheReadTokensAllTime: Int = 0
+        var cacheWriteTokensAllTime: Int = 0
         var totalTokens: Int = 0
         var latestTimestamp: Date?
+        var earliestExplicitTimestamp: Date?
+        var latestExplicitTimestamp: Date?
+        var hourlyCounts: [Int: Int] = [:]
         var perModel: [String: ModelTokenTotals] = [:]
         var dailyTokens: [String: Int] = [:]
         var dailyRequests: [String: Int] = [:]
         var dailyDates: [String: Date] = [:]
+    }
+
+    private static func extractEarliestTimestamp(from headData: Data) -> Date? {
+        let text = String(decoding: headData, as: UTF8.self)
+        var earliest: Date?
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("{"),
+                  let obj = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8)) as? [String: Any],
+                  let ts = parseSanitizedDate(obj["timestamp"] ?? obj["created_at"]) else {
+                continue
+            }
+            if let current = earliest {
+                if ts < current { earliest = ts }
+            } else {
+                earliest = ts
+            }
+        }
+        return earliest
     }
 
     private static func parseTranscriptTokens(
@@ -938,7 +1286,7 @@ public final class AntigravityProvider: UsageProvider {
         fallbackDate: Date,
         now: Date,
         sevenDaysAgo: Date,
-        ninetyDaysAgo: Date,
+        historyCutoff: Date,
         calendar: Calendar
     ) -> TranscriptParseResult {
         var result = TranscriptParseResult()
@@ -951,14 +1299,35 @@ public final class AntigravityProvider: UsageProvider {
                 continue
             }
 
-            let eventDate = parseSanitizedDate(obj["timestamp"] ?? obj["created_at"]) ?? fallbackDate
+            let explicitDate = parseSanitizedDate(obj["timestamp"] ?? obj["created_at"])
+            if let explicitDate {
+                if let earliest = result.earliestExplicitTimestamp {
+                    if explicitDate < earliest { result.earliestExplicitTimestamp = explicitDate }
+                } else {
+                    result.earliestExplicitTimestamp = explicitDate
+                }
+                if let latest = result.latestExplicitTimestamp {
+                    if explicitDate > latest { result.latestExplicitTimestamp = explicitDate }
+                } else {
+                    result.latestExplicitTimestamp = explicitDate
+                }
+            }
+
+            let eventDate = explicitDate ?? fallbackDate
             if let existing = result.latestTimestamp {
                 if eventDate > existing { result.latestTimestamp = eventDate }
             } else {
                 result.latestTimestamp = eventDate
             }
 
-            guard eventDate >= ninetyDaysAgo else { continue }
+            guard eventDate >= historyCutoff else { continue }
+
+            if let explicitDate {
+                let hour = calendar.component(.hour, from: explicitDate)
+                if (0...23).contains(hour) {
+                    result.hourlyCounts[hour, default: 0] += 1
+                }
+            }
 
             let dayStart = calendar.startOfDay(for: eventDate)
             let dayKey = DailyActivityPoint.dateKey(for: dayStart, calendar: calendar)
@@ -978,37 +1347,47 @@ public final class AntigravityProvider: UsageProvider {
 
             guard let usageDict else { continue }
 
-            let input = intValue(
+            let input = max(0, intValue(
                 usageDict["input_tokens"]
                     ?? usageDict["prompt_tokens"]
                     ?? usageDict["inputTokens"]
-            ) ?? 0
-            let output = intValue(
+            ) ?? 0)
+            let output = max(0, intValue(
                 usageDict["output_tokens"]
                     ?? usageDict["completion_tokens"]
                     ?? usageDict["outputTokens"]
-            ) ?? 0
-            let cached = intValue(
+            ) ?? 0)
+            let cached = max(0, intValue(
                 usageDict["cached_tokens"]
                     ?? usageDict["cache_read_input_tokens"]
                     ?? usageDict["cachedInputTokens"]
-            ) ?? 0
-            let reasoning = intValue(
+            ) ?? 0)
+            let cacheWrite = max(0, intValue(
+                usageDict["cache_creation_input_tokens"]
+                    ?? usageDict["cacheCreationInputTokens"]
+                    ?? usageDict["cache_write_tokens"]
+            ) ?? 0)
+            let reasoning = max(0, intValue(
                 usageDict["reasoning_tokens"]
                     ?? usageDict["thinking_tokens"]
                     ?? usageDict["reasoningTokens"]
-            ) ?? 0
+            ) ?? 0)
             let explicitTotal = intValue(usageDict["total_tokens"] ?? usageDict["totalTokens"])
-            let lineTotal = explicitTotal ?? (input + output + cached + reasoning)
+            let lineTotal = explicitTotal ?? (input + output + cached + cacheWrite + reasoning)
             guard lineTotal > 0 else { continue }
 
             result.totalTokens += lineTotal
+            result.inputTokensAllTime += input
+            result.outputTokensAllTime += output
+            result.cacheReadTokensAllTime += cached
+            result.cacheWriteTokensAllTime += cacheWrite
             result.dailyTokens[dayKey, default: 0] += lineTotal
 
             if eventDate >= sevenDaysAgo {
-                result.inputTokensLast7Days += max(0, input)
-                result.outputTokensLast7Days += max(0, output)
-                result.cachedTokensLast7Days += max(0, cached)
+                result.inputTokensLast7Days += input
+                result.outputTokensLast7Days += output
+                result.cachedTokensLast7Days += cached
+                result.cacheWriteTokensLast7Days += cacheWrite
                 result.tokensLast7Days += lineTotal
             }
             if calendar.isDate(eventDate, inSameDayAs: now) {
@@ -1021,10 +1400,10 @@ public final class AntigravityProvider: UsageProvider {
                 usageDict["model"]
             ) {
                 var totals = result.perModel[modelName] ?? ModelTokenTotals()
-                totals.input += max(0, input)
-                totals.output += max(0, output)
-                totals.cached += max(0, cached)
-                totals.reasoning += max(0, reasoning)
+                totals.input += input
+                totals.output += output
+                totals.cached += cached + cacheWrite
+                totals.reasoning += reasoning
                 totals.requests += 1
                 result.perModel[modelName] = totals
             }

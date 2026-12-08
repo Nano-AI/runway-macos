@@ -130,6 +130,35 @@ private final class MockKeychainReader: KeychainReading, @unchecked Sendable {
     }
 }
 
+private final class MockProcessRunner: ProcessRunning, @unchecked Sendable {
+    private let lock = NSLock()
+    private var output: ProcessOutput
+    private var _invocations: [(executablePath: String, arguments: [String])] = []
+
+    init(stdout: String, exitCode: Int32 = 0) {
+        self.output = ProcessOutput(stdout: Data(stdout.utf8), exitCode: exitCode)
+    }
+
+    var callCount: Int {
+        lock.withLock { _invocations.count }
+    }
+
+    var invocations: [(executablePath: String, arguments: [String])] {
+        lock.withLock { _invocations }
+    }
+
+    func run(
+        executableURL: URL,
+        arguments: [String],
+        timeout: TimeInterval
+    ) async throws -> ProcessOutput {
+        lock.withLock {
+            _invocations.append((executableURL.path, arguments))
+            return output
+        }
+    }
+}
+
 private final class InMemoryFileSystem: FileSystemReading, @unchecked Sendable {
     struct Entry: Sendable {
         let data: Data
@@ -140,6 +169,13 @@ private final class InMemoryFileSystem: FileSystemReading, @unchecked Sendable {
     private let lock = NSLock()
     private var files: [String: Entry] = [:]
     private var recordedListFilesCalls: [(url: URL, ext: String?, modifiedSince: Date?, maxFiles: Int)] = []
+    private var _readDataCallCount: Int = 0
+
+    var readDataCallCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _readDataCallCount
+    }
 
     init(homeDirectory: URL = URL(fileURLWithPath: "/Users/testuser", isDirectory: true)) {
         self.homeDirectory = homeDirectory
@@ -161,6 +197,7 @@ private final class InMemoryFileSystem: FileSystemReading, @unchecked Sendable {
     func readData(at url: URL) throws -> Data {
         lock.lock()
         defer { lock.unlock() }
+        _readDataCallCount += 1
         guard let entry = files[url.standardizedFileURL.path] else {
             throw CocoaError(.fileReadNoSuchFile)
         }
@@ -224,7 +261,7 @@ private enum ClaudeTestFixtures {
         accessToken: String = "sk-ant-oat01-test-token",
         expiresAt: Double = 1_775_966_400_000, // fixedNow + 10h in ms
         subscriptionType: String? = "max",
-        rateLimitTier: String? = "default_claude_max_5x"
+        rateLimitTier: String? = nil
     ) -> String {
         let subPart = subscriptionType.map { "\"subscriptionType\": \"\($0)\"," } ?? ""
         let tierPart = rateLimitTier.map { "\"rateLimitTier\": \"\($0)\"," } ?? ""
@@ -678,8 +715,14 @@ struct ClaudeProviderTests {
         #expect(stats.totalTokensToday == 120_000)
         #expect(stats.inputTokensLast7Days == 150_000)
         #expect(stats.outputTokensLast7Days == 40_000)
-        #expect(stats.cachedTokensLast7Days == 75_000)
+        #expect(stats.cachedTokensLast7Days == 60_000)
+        #expect(stats.cacheWriteTokensLast7Days == 15_000)
         #expect(stats.totalTokensLast7Days == 265_000)
+        #expect(stats.totalInputTokensAllTime == 150_000)
+        #expect(stats.totalOutputTokensAllTime == 40_000)
+        #expect(stats.totalCacheReadTokensAllTime == 60_000)
+        #expect(stats.totalCacheWriteTokensAllTime == 15_000)
+        #expect(stats.totalSessionsAllTime == 20)
         #expect(stats.perModel.count == 2)
         // Sorted by total tokens descending (opus 175k > sonnet 90k)
         #expect(stats.perModel.first?.id == "claude-opus-4-6")
@@ -687,7 +730,7 @@ struct ClaudeProviderTests {
         #expect(stats.lastActivityAt != nil)
     }
 
-    @Test("Scans bounded ~/.claude/projects/**/*.jsonl up to 90d (max 150 files) keeping 7d totals exact while populating 90d history")
+    @Test("Scans bounded ~/.claude/projects/**/*.jsonl up to 180d (max 200 files) keeping 7d totals exact while populating 180d history")
     func parsesProjectsJSONLBounded() async {
         let now = ClaudeTestFixtures.fixedNow
         let fs = InMemoryFileSystem()
@@ -713,22 +756,22 @@ struct ClaudeProviderTests {
             modifiedAt: now.addingTimeInterval(-3 * 86_400)
         )
 
-        // 20 days ago session (inside 90d history, outside 7d totals)
+        // 120 days ago session (inside 180d history, outside 7d totals)
         fs.addFile(
-            relativePath: ".claude/projects/proj-20d/session-20d.jsonl",
+            relativePath: ".claude/projects/proj-120d/session-120d.jsonl",
             content: """
-            {"type":"assistant","sessionId":"s-20d","cwd":"/Users/testuser/Documents/proj-20d","timestamp":"2026-03-22T12:00:00Z","message":{"id":"msg_20d","model":"claude-haiku-4-5-20251001","usage":{"input_tokens":3000,"output_tokens":1000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}
+            {"type":"assistant","sessionId":"s-120d","cwd":"/Users/testuser/Documents/proj-120d","timestamp":"2025-12-12T12:00:00Z","message":{"id":"msg_120d","model":"claude-haiku-4-5-20251001","usage":{"input_tokens":3000,"output_tokens":1000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}
             """,
-            modifiedAt: now.addingTimeInterval(-20 * 86_400)
+            modifiedAt: now.addingTimeInterval(-120 * 86_400)
         )
 
-        // 100 days ago session (outside 90d — excluded by modifiedSince)
+        // 200 days ago session (outside 180d — excluded by modifiedSince)
         fs.addFile(
             relativePath: ".claude/projects/proj-old/session-old.jsonl",
             content: """
-            {"type":"assistant","sessionId":"s-old","timestamp":"2026-01-01T12:00:00Z","message":{"id":"msg_old","model":"claude-opus-4-6","usage":{"input_tokens":999999,"output_tokens":999999}}}
+            {"type":"assistant","sessionId":"s-old","timestamp":"2025-09-20T12:00:00Z","message":{"id":"msg_old","model":"claude-opus-4-6","usage":{"input_tokens":999999,"output_tokens":999999}}}
             """,
-            modifiedAt: now.addingTimeInterval(-100 * 86_400)
+            modifiedAt: now.addingTimeInterval(-200 * 86_400)
         )
 
         let provider = ClaudeProvider(
@@ -741,19 +784,30 @@ struct ClaudeProviderTests {
         let snapshot = await provider.fetchSnapshot(now: now)
         let stats = try! #require(snapshot.localStats)
 
-        #expect(fs.lastListFilesMaxFiles == 150)
+        #expect(fs.lastListFilesMaxFiles == 200)
         #expect(stats.sessionsToday == 1)
         #expect(stats.sessionsLast7Days == 2)
 
         // Today tokens: msg_1 (3500) + msg_2 (6000) = 9500
         #expect(stats.totalTokensToday == 9500)
-        // 7d tokens strictly exclude 20d and 100d sessions: 9500 + msg_3 (3500) = 13000
+        // 7d tokens strictly exclude 120d and 200d sessions: 9500 + msg_3 (3500) = 13000
         #expect(stats.totalTokensLast7Days == 13_000)
         #expect(stats.inputTokensLast7Days == 7000)
         #expect(stats.outputTokensLast7Days == 1800)
-        #expect(stats.cachedTokensLast7Days == 4200)
+        #expect(stats.cachedTokensLast7Days == 3500)
+        #expect(stats.cacheWriteTokensLast7Days == 700)
 
-        // Per-model breakdown covers full 90d scanned history (excludes 100d):
+        // 180d all-time scanned totals include 120d session (excludes 200d)
+        #expect(stats.totalSessionsAllTime == 3)
+        #expect(stats.totalInputTokensAllTime == 10_000)
+        #expect(stats.totalOutputTokensAllTime == 2800)
+        #expect(stats.totalCacheReadTokensAllTime == 3500)
+        #expect(stats.totalCacheWriteTokensAllTime == 700)
+
+        // Longest session from session-today.jsonl: 15:00:00Z -> 16:30:00Z = 5400s
+        #expect(stats.longestSessionSeconds == 5400)
+
+        // Per-model breakdown covers full 180d scanned history (excludes 200d):
         // sonnet = 7000 (2 reqs), opus = 6000 (1 req), haiku = 4000 (1 req)
         #expect(stats.perModel.count == 3)
         #expect(stats.perModel[0].id == "claude-sonnet-4-5-20250929")
@@ -766,8 +820,8 @@ struct ClaudeProviderTests {
         #expect(stats.perModel[2].totalTokens == 4000)
         #expect(stats.perModel[2].requestCount == 1)
 
-        // Daily activity includes 3 active days within 90d (2026-03-22, 2026-04-08, 2026-04-11)
-        #expect(stats.dailyActivity.map(\.id) == ["2026-03-22", "2026-04-08", "2026-04-11"])
+        // Daily activity includes 3 active days within 180d (2025-12-12, 2026-04-08, 2026-04-11)
+        #expect(stats.dailyActivity.map(\.id) == ["2025-12-12", "2026-04-08", "2026-04-11"])
         #expect(stats.dailyActivity.first?.tokens == 4000)
         #expect(stats.dailyActivity.last?.tokens == 9500)
         #expect(stats.dailyActivity.last?.requests == 2)
@@ -1071,5 +1125,263 @@ struct ClaudeProviderTests {
         #expect(stats.topProjects[2].sessions == 2)
         #expect(stats.topProjects[3].name == "tie-one")
         #expect(stats.topProjects[3].sessions == 1)
+    }
+
+    @Test("Extracts cacheWrite, lifetime all-time counters, longestSessionSeconds (ms & span), and hourlyActivity from stats-cache + JSONL")
+    func extractsAllTimeCountersLongestSessionAndHourlyActivity() async {
+        let now = ClaudeTestFixtures.fixedNow
+        let fs = InMemoryFileSystem()
+
+        // stats-cache with lifetime modelUsage, totalSessions, longestSession (duration in ms > 10_000_000), and hourCounts
+        fs.addFile(
+            relativePath: ".claude/stats-cache.json",
+            content: """
+            {
+              "totalSessions": 215,
+              "totalMessages": 4800,
+              "longestSession": {
+                "sessionId": "marathon-1",
+                "duration": 650820000,
+                "messageCount": 420
+              },
+              "hourCounts": {
+                "9": 15,
+                "14": 64,
+                "23": 8
+              },
+              "modelUsage": {
+                "claude-opus-4-6": {
+                  "inputTokens": 5000000,
+                  "outputTokens": 1200000,
+                  "cacheReadInputTokens": 40000000,
+                  "cacheCreationInputTokens": 8000000,
+                  "totalRequests": 900
+                },
+                "claude-sonnet-4-5-20250929": {
+                  "inputTokens": 2000000,
+                  "outputTokens": 800000,
+                  "cacheReadInputTokens": 15000000,
+                  "cacheCreationInputTokens": 3000000,
+                  "totalRequests": 600
+                }
+              }
+            }
+            """,
+            modifiedAt: now
+        )
+
+        // JSONL with a 2h span (7200s) and assistant entries at known local calendar hours <= now
+        let calendar = Calendar.current
+        let tMinus2h = now.addingTimeInterval(-7_200)
+        let tMinus1h = now.addingTimeInterval(-3_600)
+        let hMinus2 = calendar.component(.hour, from: tMinus2h)
+        let hMinus1 = calendar.component(.hour, from: tMinus1h)
+        let hNow = calendar.component(.hour, from: now)
+        let fmt = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
+
+        fs.addFile(
+            relativePath: ".claude/projects/-Users-testuser-Documents-runway/s1.jsonl",
+            content: """
+            {"type":"user","sessionId":"s1","cwd":"/Users/testuser/Documents/runway","timestamp":"\(fmt.format(tMinus2h))"}
+            {"type":"assistant","sessionId":"s1","timestamp":"\(fmt.format(tMinus2h))","message":{"id":"a1","model":"claude-opus-4-6","usage":{"input_tokens":1000,"output_tokens":400,"cache_read_input_tokens":5000,"cache_creation_input_tokens":1500}}}
+            {"type":"assistant","sessionId":"s1","timestamp":"\(fmt.format(tMinus1h))","message":{"id":"a2","model":"claude-opus-4-6","usage":{"input_tokens":2000,"output_tokens":600,"cache_read_input_tokens":7000,"cache_creation_input_tokens":2500}}}
+            {"type":"assistant","sessionId":"s1","timestamp":"\(fmt.format(now))","message":{"id":"a3","model":"claude-opus-4-6","usage":{"input_tokens":500,"output_tokens":100,"cache_read_input_tokens":1000,"cache_creation_input_tokens":500}}}
+            """,
+            modifiedAt: now
+        )
+
+        let provider = ClaudeProvider(
+            httpClient: MockHTTPClient(responses: []),
+            keychain: MockKeychainReader(outcomes: [.data(nil)]),
+            fileSystem: fs,
+            homeDirectory: fs.homeDirectory
+        )
+
+        let snap = await provider.fetchSnapshot(now: now)
+        let stats = try! #require(snap.localStats)
+
+        // 7d cache read vs cache write tracked separately from JSONL
+        #expect(stats.inputTokensLast7Days == 3500)
+        #expect(stats.outputTokensLast7Days == 1100)
+        #expect(stats.cachedTokensLast7Days == 13_000)
+        #expect(stats.cacheWriteTokensLast7Days == 4500)
+        #expect(stats.totalTokensLast7Days == 22_100)
+
+        // All-time lifetime counters elevated via max(jsonl, stats-cache)
+        #expect(stats.totalSessionsAllTime == 215)
+        #expect(stats.totalInputTokensAllTime == 7_000_000)
+        #expect(stats.totalOutputTokensAllTime == 2_000_000)
+        #expect(stats.totalCacheReadTokensAllTime == 55_000_000)
+        #expect(stats.totalCacheWriteTokensAllTime == 11_000_000)
+
+        // longestSessionSeconds: stats-cache 650_820_000 ms -> 650_820s beats JSONL 7200s span
+        #expect(stats.longestSessionSeconds == 650_820.0)
+
+        // hourlyActivity merged: cache hours (9, 14, 23) + JSONL local hours (hMinus2, hMinus1, hNow)
+        #expect(stats.hourlyActivity[9] == 15)
+        #expect(stats.hourlyActivity[14] == 64)
+        #expect(stats.hourlyActivity[23] == 8)
+        #expect((stats.hourlyActivity[hMinus2] ?? 0) >= 1)
+        #expect((stats.hourlyActivity[hMinus1] ?? 0) >= 1)
+        #expect((stats.hourlyActivity[hNow] ?? 0) >= 1)
+
+        // Also verify JSONL span wins when larger than stats-cache longestSession (in seconds <= 10_000_000)
+        let fsSpanWins = InMemoryFileSystem()
+        fsSpanWins.addFile(
+            relativePath: ".claude/stats-cache.json",
+            content: """
+            {
+              "longestSession": { "duration": 1800 }
+            }
+            """,
+            modifiedAt: now
+        )
+        let longStart = now.addingTimeInterval(-14_400) // 4h ago
+        fsSpanWins.addFile(
+            relativePath: ".claude/projects/demo/long.jsonl",
+            content: """
+            {"type":"user","sessionId":"long1","timestamp":"\(fmt.format(longStart))"}
+            {"type":"assistant","sessionId":"long1","timestamp":"\(fmt.format(now))","message":{"model":"claude-opus-4-6","usage":{"input_tokens":100,"output_tokens":50}}}
+            """,
+            modifiedAt: now
+        )
+        let provider2 = ClaudeProvider(
+            httpClient: MockHTTPClient(responses: []),
+            keychain: MockKeychainReader(outcomes: [.data(nil)]),
+            fileSystem: fsSpanWins,
+            homeDirectory: fsSpanWins.homeDirectory
+        )
+        let snap2 = await provider2.fetchSnapshot(now: now)
+        #expect(snap2.localStats?.longestSessionSeconds == 14_400.0)
+    }
+
+    @Test("Caches local JSONL and stats-cache scan for 60s by file mtime and invalidates immediately on file change")
+    func cachesLocalStatsWithin60SecondsAndInvalidatesOnMtimeChange() async {
+        let now = ClaudeTestFixtures.fixedNow
+        let fs = InMemoryFileSystem()
+        fs.addFile(
+            relativePath: ".claude/stats-cache.json",
+            content: """
+            { "totalSessions": 5 }
+            """,
+            modifiedAt: now
+        )
+        fs.addFile(
+            relativePath: ".claude/projects/demo/s1.jsonl",
+            content: """
+            {"type":"assistant","sessionId":"s1","timestamp":"2026-04-11T17:00:00Z","message":{"id":"m1","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":1000,"output_tokens":200}}}
+            """,
+            modifiedAt: now
+        )
+
+        let provider = ClaudeProvider(
+            httpClient: MockHTTPClient(responses: []),
+            keychain: MockKeychainReader(outcomes: [.data(nil)]),
+            fileSystem: fs,
+            homeDirectory: fs.homeDirectory
+        )
+
+        // Call 1: cold scan reads both stats-cache.json and s1.jsonl (2 reads)
+        let snap1 = await provider.fetchSnapshot(now: now)
+        #expect(snap1.localStats?.totalTokensToday == 1200)
+        #expect(fs.readDataCallCount == 2)
+
+        // Call 2 (+30s, unchanged mtimes): cache hit -> zero additional disk reads!
+        let snap2 = await provider.fetchSnapshot(now: now.addingTimeInterval(30))
+        #expect(snap2.localStats?.totalTokensToday == 1200)
+        #expect(fs.readDataCallCount == 2)
+
+        // Call 3 (+40s, updated JSONL mtime): immediate invalidation -> re-reads & reflects new tokens
+        let modifiedTime = now.addingTimeInterval(40)
+        fs.addFile(
+            relativePath: ".claude/projects/demo/s1.jsonl",
+            content: """
+            {"type":"assistant","sessionId":"s1","timestamp":"2026-04-11T17:00:00Z","message":{"id":"m1","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":1000,"output_tokens":200}}}
+            {"type":"assistant","sessionId":"s1","timestamp":"2026-04-11T17:10:00Z","message":{"id":"m2","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":500,"output_tokens":300}}}
+            """,
+            modifiedAt: modifiedTime
+        )
+        let snap3 = await provider.fetchSnapshot(now: modifiedTime)
+        #expect(snap3.localStats?.totalTokensToday == 2000)
+        #expect(fs.readDataCallCount == 4)
+
+        // Call 4 (+105s, >60s after Call 3): TTL expired -> refreshes from disk
+        let snap4 = await provider.fetchSnapshot(now: now.addingTimeInterval(105))
+        #expect(snap4.localStats?.totalTokensToday == 2000)
+        #expect(fs.readDataCallCount == 6)
+    }
+
+    @Test("Formats planName intelligently from subscriptionType and rateLimitTier / planTier")
+    func formatsPlanNameWithRateLimitTier() {
+        #expect(ClaudeProvider.formatPlanName(subscriptionType: "max", rateLimitTier: "default_claude_max_20x") == "Max (20x)")
+        #expect(ClaudeProvider.formatPlanName(subscriptionType: "max", rateLimitTier: "max_20x") == "Max (20x)")
+        #expect(ClaudeProvider.formatPlanName(subscriptionType: "max", rateLimitTier: "default_claude_max_5x") == "Max (5x)")
+        #expect(ClaudeProvider.formatPlanName(subscriptionType: "max", rateLimitTier: "max_5x") == "Max (5x)")
+        #expect(ClaudeProvider.formatPlanName(subscriptionType: nil, rateLimitTier: "default_claude_max_20x") == "Max (20x)")
+        #expect(ClaudeProvider.formatPlanName(subscriptionType: "max", rateLimitTier: "default_claude_ultra") == "Ultra")
+        #expect(ClaudeProvider.formatPlanName(subscriptionType: "ultra", rateLimitTier: nil) == "Ultra")
+        #expect(ClaudeProvider.formatPlanName(subscriptionType: "max", rateLimitTier: nil) == "Max")
+        #expect(ClaudeProvider.formatPlanName(subscriptionType: "pro", rateLimitTier: nil) == "Pro")
+        #expect(ClaudeProvider.formatPlanName(subscriptionType: "team", rateLimitTier: nil) == "Team")
+        #expect(ClaudeProvider.formatPlanName(subscriptionType: "enterprise", rateLimitTier: nil) == "Enterprise")
+    }
+
+    @Test("Caches static planName and accountIdentifier once per boot from credentials and claude auth status")
+    func cachesPlanAndAccountMetadataOncePerBoot() async {
+        let now = ClaudeTestFixtures.fixedNow
+        let expMs = now.addingTimeInterval(300).timeIntervalSince1970 * 1000.0
+        let http = MockHTTPClient(responses: [.json(ClaudeTestFixtures.liveUsageJSON)])
+        // Credentials only report "max" without rateLimitTier; `claude auth status` supplies planTier: "max_20x" + email
+        let keychain = MockKeychainReader(outcomes: [
+            .data(Data(ClaudeTestFixtures.credentialsJSON(
+                accessToken: "tok-1",
+                expiresAt: expMs,
+                subscriptionType: "max",
+                rateLimitTier: nil
+            ).utf8)),
+            .data(Data(ClaudeTestFixtures.credentialsJSON(
+                accessToken: "tok-2",
+                expiresAt: expMs + 3_600_000,
+                subscriptionType: "max",
+                rateLimitTier: nil
+            ).utf8))
+        ])
+
+        let fs = InMemoryFileSystem()
+        fs.addFile(relativePath: ".local/bin/claude", content: "#!/bin/sh\n", modifiedAt: now)
+
+        let runner = MockProcessRunner(stdout: """
+        {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "email": "dev@anthropic.com",
+          "subscriptionType": "max",
+          "planTier": "max_20x"
+        }
+        """)
+        let resolver = CLIPathResolver(fileSystem: fs, environmentPATH: "")
+
+        let provider = ClaudeProvider(
+            httpClient: http,
+            keychain: keychain,
+            fileSystem: fs,
+            homeDirectory: fs.homeDirectory,
+            processRunner: runner,
+            cliResolver: resolver
+        )
+
+        // First fetch: probes `claude auth status` once, resolves "Max (20x)" + email
+        let snap1 = await provider.fetchSnapshot(now: now)
+        #expect(snap1.planName == "Max (20x)")
+        #expect(snap1.accountIdentifier == "dev@anthropic.com")
+        #expect(runner.callCount == 1)
+        #expect(runner.invocations.first?.arguments == ["auth", "status"])
+
+        // Second fetch after token expiry: re-reads Keychain for new token, but NEVER re-runs `claude auth status`
+        let snap2 = await provider.fetchSnapshot(now: now.addingTimeInterval(600))
+        #expect(snap2.planName == "Max (20x)")
+        #expect(snap2.accountIdentifier == "dev@anthropic.com")
+        #expect(runner.callCount == 1)
+        #expect(keychain.callCount == 2)
     }
 }

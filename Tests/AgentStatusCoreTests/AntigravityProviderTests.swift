@@ -223,7 +223,7 @@ struct AntigravityProviderTests {
         #expect(snapshot.provider == .antigravity)
         #expect(snapshot.source == .liveCLI)
         #expect(snapshot.status == .healthy)
-        #expect(snapshot.planName == "Google AI Ultra")
+        #expect(snapshot.planName == "AI Ultra")
         #expect(snapshot.accountIdentifier == "dev@antigravity.google")
 
         // Primary window: Gemini 5h (1 - 0.85 = 15% used)
@@ -728,30 +728,35 @@ struct AntigravityProviderTests {
         #expect(runner.invocations.last?.executablePath == agyPath)
     }
 
-    @Test("Buckets 90-day dailyActivity accurately while preserving strict today and 7d session counters")
-    func bucketsNinetyDayDailyActivity() async {
+    @Test("Buckets 180-day dailyActivity and all-time totals while preserving strict today and 7d counters")
+    func bucketsOneEightyDayDailyActivityAndAllTimeTotals() async {
         let brainRoot = "/Users/tester/.gemini/antigravity/brain"
         let todayA = "\(brainRoot)/conv-today-a"
         let todayB = "\(brainRoot)/conv-today-b"
         let threeDaysAgo = "\(brainRoot)/conv-3d"
         let twentyFiveDaysAgo = "\(brainRoot)/conv-25d"
-        let ancient = "\(brainRoot)/conv-110d"
+        let oneHundredTenDaysAgo = "\(brainRoot)/conv-110d"
+        let ancient = "\(brainRoot)/conv-200d"
 
         let dateTodayA = fixedNow.addingTimeInterval(-1_800)
         let dateTodayB = fixedNow.addingTimeInterval(-300)
         let date3d = fixedNow.addingTimeInterval(-3 * 86_400)
         let date25d = fixedNow.addingTimeInterval(-25 * 86_400)
         let date110d = fixedNow.addingTimeInterval(-110 * 86_400)
+        let date200d = fixedNow.addingTimeInterval(-200 * 86_400)
 
         let isoFormatter = ISO8601DateFormatter()
         let tTodayA = """
-        {"role":"assistant","timestamp":"\(isoFormatter.string(from: dateTodayA))","model":"gemini-2.5-pro","usage":{"input_tokens":1000,"output_tokens":500}}
+        {"role":"assistant","timestamp":"\(isoFormatter.string(from: dateTodayA))","model":"gemini-2.5-pro","usage":{"input_tokens":1000,"output_tokens":500,"cached_tokens":200,"cache_creation_input_tokens":100}}
         """
         let tTodayB = """
         {"role":"assistant","timestamp":"\(isoFormatter.string(from: dateTodayB))","model":"gemini-2.5-pro","usage":{"input_tokens":400,"output_tokens":100}}
         """
         let t25d = """
-        {"role":"assistant","timestamp":"\(isoFormatter.string(from: date25d))","model":"gemini-2.5-flash","usage":{"input_tokens":3000,"output_tokens":1000}}
+        {"role":"assistant","timestamp":"\(isoFormatter.string(from: date25d))","model":"gemini-2.5-flash","usage":{"input_tokens":3000,"output_tokens":1000,"cached_tokens":500,"cache_creation_input_tokens":250}}
+        """
+        let t110d = """
+        {"role":"assistant","timestamp":"\(isoFormatter.string(from: date110d))","model":"gemini-2.5-pro","usage":{"input_tokens":2000,"output_tokens":400}}
         """
 
         let fs = makeFSWithAgy(extraEntries: [
@@ -763,7 +768,9 @@ struct AntigravityProviderTests {
             threeDaysAgo: .init(data: Data(), modifiedAt: date3d, isDirectory: true, isExecutable: false),
             twentyFiveDaysAgo: .init(data: Data(), modifiedAt: date25d, isDirectory: true, isExecutable: false),
             "\(twentyFiveDaysAgo)/.system_generated/logs/transcript.jsonl": .init(data: Data(t25d.utf8), modifiedAt: date25d, isDirectory: false, isExecutable: false),
-            ancient: .init(data: Data(), modifiedAt: date110d, isDirectory: true, isExecutable: false)
+            oneHundredTenDaysAgo: .init(data: Data(), modifiedAt: date110d, isDirectory: true, isExecutable: false),
+            "\(oneHundredTenDaysAgo)/.system_generated/logs/transcript.jsonl": .init(data: Data(t110d.utf8), modifiedAt: date110d, isDirectory: false, isExecutable: false),
+            ancient: .init(data: Data(), modifiedAt: date200d, isDirectory: true, isExecutable: false)
         ])
 
         let json = """
@@ -786,31 +793,39 @@ struct AntigravityProviderTests {
         // Today & 7d counters stay strictly scoped
         #expect(stats?.sessionsToday == 2)
         #expect(stats?.sessionsLast7Days == 3)
-        #expect(stats?.totalTokensToday == 2_000)
-        #expect(stats?.totalTokensLast7Days == 2_000)
+        #expect(stats?.totalTokensToday == 2_300)
+        #expect(stats?.totalTokensLast7Days == 2_300)
+        #expect(stats?.inputTokensLast7Days == 1_400)
+        #expect(stats?.outputTokensLast7Days == 600)
+        #expect(stats?.cachedTokensLast7Days == 200)
+        #expect(stats?.cacheWriteTokensLast7Days == 100)
 
-        // Daily activity includes 25d ago, 3d ago, and merged today (excludes 110d ago)
+        // 180d all-time counters include 25d & 110d sessions (exclude 200d)
+        #expect(stats?.totalSessionsAllTime == 5)
+        #expect(stats?.totalInputTokensAllTime == 6_400)
+        #expect(stats?.totalOutputTokensAllTime == 2_000)
+        #expect(stats?.totalCacheReadTokensAllTime == 700)
+        #expect(stats?.totalCacheWriteTokensAllTime == 350)
+
+        // Daily activity includes 110d, 25d, 3d, and merged today (excludes 200d)
         let daily = stats?.dailyActivity ?? []
-        #expect(daily.count == 3)
+        #expect(daily.count == 4)
         #expect(daily.allSatisfy { $0.provider == .antigravity })
 
         let calendar = Calendar.current
         let todayKey = DailyActivityPoint.dateKey(for: fixedNow, calendar: calendar)
         let key3d = DailyActivityPoint.dateKey(for: date3d, calendar: calendar)
         let key25d = DailyActivityPoint.dateKey(for: date25d, calendar: calendar)
+        let key110d = DailyActivityPoint.dateKey(for: date110d, calendar: calendar)
 
         let todayPoint = daily.first { $0.id == todayKey }
         #expect(todayPoint?.sessions == 2)
-        #expect(todayPoint?.tokens == 2_000)
+        #expect(todayPoint?.tokens == 2_300)
         #expect(todayPoint?.requests == 2)
 
-        let point3d = daily.first { $0.id == key3d }
-        #expect(point3d?.sessions == 1)
-
-        let point25d = daily.first { $0.id == key25d }
-        #expect(point25d?.sessions == 1)
-        #expect(point25d?.tokens == 4_000)
-        #expect(point25d?.requests == 1)
+        #expect(daily.first { $0.id == key3d }?.sessions == 1)
+        #expect(daily.first { $0.id == key25d }?.tokens == 4_750)
+        #expect(daily.first { $0.id == key110d }?.tokens == 2_400)
     }
 
     @Test("Extracts topProjects from JSONL metadata and workspace headers, excludes internal paths, ranks and caps to 10")
@@ -902,5 +917,315 @@ struct AntigravityProviderTests {
         #expect(aggregated.mostEditedProjects.first?.name == "runway")
         #expect(aggregated.totalSessions >= 14)
         #expect(aggregated.activeDays >= 11)
+    }
+
+    @Test("Computes longestSessionSeconds from transcript span and buckets hourlyActivity with dir fallback")
+    func computesLongestSessionAndHourlyActivity() async {
+        let brainRoot = "/Users/tester/.gemini/antigravity/brain"
+        let calendar = Calendar.current
+        let isoFormatter = ISO8601DateFormatter()
+
+        // Session 1: 3h 30m span (12,600s) with 3 events at hour1
+        let s1Start = fixedNow.addingTimeInterval(-5 * 3_600)
+        let s1Mid = s1Start.addingTimeInterval(3_600)
+        let s1End = s1Start.addingTimeInterval(3 * 3_600 + 30 * 60) // 12,600s span
+        let conv1 = "\(brainRoot)/conv-long"
+        let t1 = """
+        {"role":"user","timestamp":"\(isoFormatter.string(from: s1Start))"}
+        {"role":"assistant","timestamp":"\(isoFormatter.string(from: s1Mid))","usage":{"input_tokens":500,"output_tokens":100}}
+        {"role":"assistant","timestamp":"\(isoFormatter.string(from: s1End))","usage":{"input_tokens":700,"output_tokens":200}}
+        """
+
+        // Session 2: shorter 20m span (1,200s) with 2 events at s1End's hour so s1End's hour becomes the peak hour
+        let s2Start = s1End.addingTimeInterval(60)
+        let s2End = s1End.addingTimeInterval(1_260) // 1,200s span
+        let conv2 = "\(brainRoot)/conv-short"
+        let t2 = """
+        {"role":"user","timestamp":"\(isoFormatter.string(from: s2Start))"}
+        {"role":"assistant","timestamp":"\(isoFormatter.string(from: s2End))","usage":{"input_tokens":300,"output_tokens":50}}
+        """
+
+        // Session 3: no transcript file -> falls back to brain dir modification hour
+        let s3Mod = fixedNow.addingTimeInterval(-2 * 86_400)
+        let conv3 = "\(brainRoot)/conv-dir-only"
+
+        // Session 4: implausible 45-day timestamp span -> ignored by plausibility guard
+        let s4Start = fixedNow.addingTimeInterval(-50 * 86_400)
+        let s4End = fixedNow.addingTimeInterval(-5 * 86_400)
+        let conv4 = "\(brainRoot)/conv-corrupt-span"
+        let t4 = """
+        {"role":"user","timestamp":"\(isoFormatter.string(from: s4Start))"}
+        {"role":"assistant","timestamp":"\(isoFormatter.string(from: s4End))"}
+        """
+
+        let fs = makeFSWithAgy(extraEntries: [
+            brainRoot: .init(data: Data(), modifiedAt: fixedNow, isDirectory: true, isExecutable: false),
+            conv1: .init(data: Data(), modifiedAt: s1End, isDirectory: true, isExecutable: false),
+            "\(conv1)/.system_generated/logs/transcript.jsonl": .init(data: Data(t1.utf8), modifiedAt: s1End, isDirectory: false, isExecutable: false),
+            conv2: .init(data: Data(), modifiedAt: s2End, isDirectory: true, isExecutable: false),
+            "\(conv2)/.system_generated/logs/transcript.jsonl": .init(data: Data(t2.utf8), modifiedAt: s2End, isDirectory: false, isExecutable: false),
+            conv3: .init(data: Data(), modifiedAt: s3Mod, isDirectory: true, isExecutable: false),
+            conv4: .init(data: Data(), modifiedAt: s4End, isDirectory: true, isExecutable: false),
+            "\(conv4)/.system_generated/logs/transcript.jsonl": .init(data: Data(t4.utf8), modifiedAt: s4End, isDirectory: false, isExecutable: false)
+        ])
+
+        let json = """
+        {"groups":[{"name":"Gemini","buckets":[{"id":"g5","window":"5h","remaining_fraction":0.5,"reset_time":"2026-12-08T18:00:00Z"}]}]}
+        """
+        let runner = MockProcessRunner { _, _, _ in
+            ProcessOutput(stdout: Data(json.utf8), exitCode: 0)
+        }
+
+        let provider = AntigravityProvider(
+            processRunner: runner,
+            fileSystem: fs,
+            cliResolver: CLIPathResolver(fileSystem: fs, environmentPATH: ""),
+            homeDirectory: home
+        )
+
+        let snapshot = await provider.fetchSnapshot(now: fixedNow)
+        let stats = snapshot.localStats
+
+        #expect(stats?.longestSessionSeconds == 12_600)
+        #expect(stats?.totalSessionsAllTime == 4)
+
+        let peakHourExpected = calendar.component(.hour, from: s1End)
+        let dirFallbackHour = calendar.component(.hour, from: s3Mod)
+        #expect((stats?.hourlyActivity[peakHourExpected] ?? 0) >= 2)
+        #expect((stats?.hourlyActivity[dirFallbackHour] ?? 0) >= 1)
+
+        // Verify UsageAnalyticsAggregator picks up longestSessionSeconds & peakHour
+        let aggregated = UsageAnalyticsAggregator.aggregate(
+            snapshots: [snapshot],
+            timeRange: .oneEightyDays,
+            providerFilter: .antigravity,
+            now: fixedNow,
+            calendar: calendar
+        )
+        #expect(aggregated.longestSessionSeconds == 12_600)
+        #expect(aggregated.peakHour != nil)
+    }
+
+    @Test("Normalizes Antigravity tier slugs and prioritizes userTier over legacy planInfo")
+    func normalizesPlanTiersAndPrioritizesUserTier() async {
+        #expect(AntigravityProvider.normalizePlanName("g1-ultra-tier") == "AI Ultra")
+        #expect(AntigravityProvider.normalizePlanName("google_ai_ultra") == "AI Ultra")
+        #expect(AntigravityProvider.normalizePlanName("ai_ultra") == "AI Ultra")
+        #expect(AntigravityProvider.normalizePlanName("Google AI Ultra") == "AI Ultra")
+        #expect(AntigravityProvider.normalizePlanName("google_ai_ultra_20x") == "AI Ultra (20x)")
+        #expect(AntigravityProvider.normalizePlanName("ultra_5x") == "AI Ultra (5x)")
+        #expect(AntigravityProvider.normalizePlanName("g1-pro-tier") == "AI Pro")
+        #expect(AntigravityProvider.normalizePlanName("pro") == "AI Pro")
+        #expect(AntigravityProvider.normalizePlanName("g1-standard-tier") == "Free")
+        #expect(AntigravityProvider.normalizePlanName("g1-free-tier") == "Free")
+
+        // userTier must win over legacy planStatus.planInfo ("Pro")
+        let json = """
+        {
+          "status": "SUCCESS",
+          "command": {
+            "data": {
+              "planStatus": {
+                "planInfo": {
+                  "planName": "Pro"
+                }
+              },
+              "userTier": {
+                "id": "g1-ultra-tier",
+                "name": "Google AI Ultra"
+              },
+              "groups": [
+                {
+                  "name": "Gemini Models",
+                  "buckets": [
+                    {
+                      "id": "gemini-5h",
+                      "window": "5h",
+                      "remaining_fraction": 0.66,
+                      "reset_time": "2026-12-08T18:00:00Z"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+        """
+
+        let fs = makeFSWithAgy()
+        let runner = MockProcessRunner { _, _, _ in
+            ProcessOutput(stdout: Data(json.utf8), exitCode: 0)
+        }
+        let provider = AntigravityProvider(
+            processRunner: runner,
+            fileSystem: fs,
+            cliResolver: CLIPathResolver(fileSystem: fs, environmentPATH: ""),
+            homeDirectory: home
+        )
+
+        let snapshot = await provider.fetchSnapshot(now: fixedNow)
+        #expect(snapshot.planName == "AI Ultra")
+    }
+
+    @Test("Boot-cached tier and account probe reads language_server.log and cli log only once across fetches")
+    func bootCachesLocalTierAndAccountProbeOncePerSession() async {
+        let langServerLog = "/Users/tester/Library/Logs/Antigravity/language_server.log"
+        let cliLog = "/Users/tester/.gemini/antigravity-cli/log/cli-20261207_182831.log"
+
+        let logContent = """
+        I1207 17:05:20.862 [AuthProvider] SetUserTier called with userTier: "", tierDisplayName: ""
+        I1207 17:06:10.120 [AuthProvider] SetUserTier called with userTier: "g1-ultra-tier", tierDisplayName: "Google AI Ultra"
+        """
+        let cliLogContent = """
+        I1207 18:28:32.007 server_oauth.go:221] applyAuthResult: email=ultra@antigravity.google, authMethod=consumer, quotaProject=
+        """
+
+        final class CountingFileSystem: FileSystemReading, @unchecked Sendable {
+            private let base: InMemoryFileSystem
+            private let lock = NSLock()
+            private var counts: [String: Int] = [:]
+
+            init(base: InMemoryFileSystem) { self.base = base }
+            var homeDirectory: URL { base.homeDirectory }
+
+            func readCount(for path: String) -> Int {
+                let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
+                return lock.withLock { counts[normalized] ?? 0 }
+            }
+
+            func readData(at url: URL) throws -> Data {
+                let normalized = url.standardizedFileURL.path
+                lock.withLock { counts[normalized, default: 0] += 1 }
+                return try base.readData(at: url)
+            }
+
+            func listFiles(under url: URL, matchingExtension ext: String?, modifiedSince: Date?, maxFiles: Int) -> [URL] {
+                base.listFiles(under: url, matchingExtension: ext, modifiedSince: modifiedSince, maxFiles: maxFiles)
+            }
+            func listDirectories(under url: URL, modifiedSince: Date?, maxDirectories: Int) -> [URL] {
+                base.listDirectories(under: url, modifiedSince: modifiedSince, maxDirectories: maxDirectories)
+            }
+            func fileExists(at url: URL) -> Bool { base.fileExists(at: url) }
+            func isExecutableFile(at url: URL) -> Bool { base.isExecutableFile(at: url) }
+            func modificationDate(at url: URL) -> Date? { base.modificationDate(at: url) }
+        }
+
+        let baseFS = makeFSWithAgy(extraEntries: [
+            langServerLog: .init(data: Data(logContent.utf8), modifiedAt: fixedNow, isDirectory: false, isExecutable: false),
+            cliLog: .init(data: Data(cliLogContent.utf8), modifiedAt: fixedNow, isDirectory: false, isExecutable: false)
+        ])
+        let countingFS = CountingFileSystem(base: baseFS)
+
+        // Exact real-world `agy usage --json` structure (no top-level plan field)
+        let realAgyJSON = """
+        {
+          "status": "SUCCESS",
+          "command": {
+            "name": "usage",
+            "data": {
+              "groups": [
+                {
+                  "name": "Gemini Models",
+                  "buckets": [
+                    {
+                      "id": "gemini-weekly",
+                      "name": "Weekly Limit Remaining",
+                      "window": "weekly",
+                      "remaining_fraction": 0.70,
+                      "reset_time": "2026-12-13T00:51:55Z"
+                    },
+                    {
+                      "id": "gemini-5h",
+                      "name": "Five Hour Limit Remaining",
+                      "window": "5h",
+                      "remaining_fraction": 0.66,
+                      "reset_time": "2026-12-08T18:41:18Z"
+                    }
+                  ]
+                },
+                {
+                  "name": "Claude and GPT models",
+                  "buckets": [
+                    {
+                      "id": "3p-weekly",
+                      "name": "Weekly Limit Remaining",
+                      "window": "weekly",
+                      "remaining_fraction": 0.75,
+                      "reset_time": "2026-12-13T00:47:50Z"
+                    },
+                    {
+                      "id": "3p-5h",
+                      "name": "Five Hour Limit Remaining",
+                      "window": "5h",
+                      "remaining_fraction": 1.0,
+                      "reset_time": "1970-01-01T00:00:00Z"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+        """
+
+        let runner = MockProcessRunner { _, _, _ in
+            ProcessOutput(stdout: Data(realAgyJSON.utf8), exitCode: 0)
+        }
+
+        let provider = AntigravityProvider(
+            processRunner: runner,
+            fileSystem: countingFS,
+            cliResolver: CLIPathResolver(fileSystem: countingFS, environmentPATH: ""),
+            homeDirectory: home
+        )
+
+        // Fetch 3 times consecutively
+        let s1 = await provider.fetchSnapshot(now: fixedNow)
+        let s2 = await provider.fetchSnapshot(now: fixedNow.addingTimeInterval(60))
+        let s3 = await provider.fetchSnapshot(now: fixedNow.addingTimeInterval(120))
+
+        for snapshot in [s1, s2, s3] {
+            #expect(snapshot.source == .liveCLI)
+            #expect(snapshot.planName == "AI Ultra")
+            #expect(snapshot.accountIdentifier == "ultra@antigravity.google")
+            #expect(snapshot.primaryWindow?.id == "gemini-5h")
+            #expect(snapshot.secondaryWindow?.id == "gemini-weekly")
+            #expect(snapshot.modelBreakdowns.count == 4)
+        }
+
+        // Boot probe ran strictly ONCE across all 3 fetches
+        #expect(countingFS.readCount(for: langServerLog) == 1)
+        #expect(countingFS.readCount(for: cliLog) == 1)
+    }
+
+    @Test("Boot-cached settings.json tier fallback resolves Ultra when CLI output omits plan")
+    func bootCachedSettingsJSONResolvesPlan() async {
+        let settingsPath = "/Users/tester/.gemini/antigravity-cli/settings.json"
+        let settingsJSON = """
+        {
+          "model": "Gemini 4 Neon (High)",
+          "tier": "google_ai_ultra"
+        }
+        """
+
+        let fs = makeFSWithAgy(extraEntries: [
+            settingsPath: .init(data: Data(settingsJSON.utf8), modifiedAt: fixedNow, isDirectory: false, isExecutable: false)
+        ])
+        let agyJSON = """
+        {"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.8,"reset_time":"2026-12-08T18:00:00Z"}]}]}
+        """
+        let runner = MockProcessRunner { _, _, _ in
+            ProcessOutput(stdout: Data(agyJSON.utf8), exitCode: 0)
+        }
+
+        let provider = AntigravityProvider(
+            processRunner: runner,
+            fileSystem: fs,
+            cliResolver: CLIPathResolver(fileSystem: fs, environmentPATH: ""),
+            homeDirectory: home
+        )
+
+        let snapshot = await provider.fetchSnapshot(now: fixedNow)
+        #expect(snapshot.planName == "AI Ultra")
     }
 }

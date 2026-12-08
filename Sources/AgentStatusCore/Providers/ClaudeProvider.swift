@@ -7,33 +7,56 @@ public final class ClaudeProvider: UsageProvider, Sendable {
     private static let keychainService = "Claude Code-credentials"
     private static let betaHeaderValue = "oauth-2025-04-20"
     private static let userAgentValue = "claude-code/2.1.0"
-    private static let maxProjectJSONLFiles = 150
+    private static let maxProjectJSONLFiles = 200
     private static let maxTopProjects = 10
+    private static let localStatsCacheTTL: TimeInterval = 60.0
     private static let sevenDaysInterval: TimeInterval = 7 * 86_400
-    private static let ninetyDaysInterval: TimeInterval = 90 * 86_400
+    private static let oneEightyDaysInterval: TimeInterval = 180 * 86_400
 
     private let httpClient: any HTTPClient
     private let keychain: any KeychainReading
     private let fileSystem: any FileSystemReading
     private let homeDirectory: URL
+    private let processRunner: (any ProcessRunning)?
+    private let cliResolver: CLIPathResolver
     private let state = StateBox()
 
+    public convenience init() {
+        let fs = LocalFileSystemReader()
+        self.init(
+            httpClient: URLSessionHTTPClient(),
+            keychain: MacKeychainReader(),
+            fileSystem: fs,
+            homeDirectory: nil,
+            processRunner: FoundationProcessRunner(),
+            cliResolver: CLIPathResolver(fileSystem: fs)
+        )
+    }
+
     public init(
-        httpClient: any HTTPClient = URLSessionHTTPClient(),
+        httpClient: any HTTPClient,
         keychain: any KeychainReading = MacKeychainReader(),
         fileSystem: any FileSystemReading = LocalFileSystemReader(),
-        homeDirectory: URL? = nil
+        homeDirectory: URL? = nil,
+        processRunner: (any ProcessRunning)? = nil,
+        cliResolver: CLIPathResolver? = nil
     ) {
         self.httpClient = httpClient
         self.keychain = keychain
         self.fileSystem = fileSystem
         self.homeDirectory = homeDirectory ?? fileSystem.homeDirectory
+        self.processRunner = processRunner
+        self.cliResolver = cliResolver ?? CLIPathResolver(fileSystem: fileSystem)
     }
 
     public func fetchSnapshot(now: Date) async -> ProviderUsageSnapshot {
         let localStats = loadLocalStats(now: now)
+        let credentials = loadCredentials(now: now)
+        let bootMeta = await resolveBootMetadata(credentials: credentials)
+        let resolvedPlanName = bootMeta.planName ?? credentials?.planName
+        let resolvedAccount = bootMeta.accountIdentifier
 
-        guard let credentials = loadCredentials(now: now) else {
+        guard let credentials else {
             let reason = state.isKeychainDenied()
                 ? "Keychain access denied and no ~/.claude/.credentials.json found"
                 : "No Claude OAuth credentials found"
@@ -41,6 +64,8 @@ public final class ClaudeProvider: UsageProvider, Sendable {
                 provider: .claude,
                 status: .unauthenticated(hint: ProviderID.claude.signInHint),
                 source: localStats != nil ? .localLogs : .none,
+                planName: resolvedPlanName,
+                accountIdentifier: resolvedAccount,
                 modelBreakdowns: [],
                 localStats: localStats,
                 fetchedAt: now,
@@ -51,7 +76,8 @@ public final class ClaudeProvider: UsageProvider, Sendable {
         if let activeReason = state.activeRateLimitReason(at: now) {
             return makeRateLimitedSnapshot(
                 reason: activeReason,
-                planName: credentials.planName,
+                planName: resolvedPlanName,
+                accountIdentifier: resolvedAccount,
                 localStats: localStats,
                 now: now
             )
@@ -71,7 +97,8 @@ public final class ClaudeProvider: UsageProvider, Sendable {
         } catch {
             return makeFallbackSnapshot(
                 reason: "Network error: \(error.localizedDescription)",
-                planName: credentials.planName,
+                planName: resolvedPlanName,
+                accountIdentifier: resolvedAccount,
                 localStats: localStats,
                 now: now
             )
@@ -82,14 +109,16 @@ public final class ClaudeProvider: UsageProvider, Sendable {
             guard let payload = try? JSONDecoder().decode(ClaudeUsageResponse.self, from: data) else {
                 return makeFallbackSnapshot(
                     reason: "Failed to decode Claude usage response",
-                    planName: credentials.planName,
+                    planName: resolvedPlanName,
+                    accountIdentifier: resolvedAccount,
                     localStats: localStats,
                     now: now
                 )
             }
             let snapshot = buildLiveSnapshot(
                 from: payload,
-                planName: credentials.planName,
+                planName: resolvedPlanName,
+                accountIdentifier: resolvedAccount,
                 localStats: localStats,
                 now: now
             )
@@ -102,7 +131,8 @@ public final class ClaudeProvider: UsageProvider, Sendable {
                 provider: .claude,
                 status: .unauthenticated(hint: ProviderID.claude.signInHint),
                 source: localStats != nil ? .localLogs : .none,
-                planName: credentials.planName,
+                planName: resolvedPlanName,
+                accountIdentifier: resolvedAccount,
                 modelBreakdowns: [],
                 localStats: localStats,
                 fetchedAt: now,
@@ -124,7 +154,8 @@ public final class ClaudeProvider: UsageProvider, Sendable {
             }
             return makeRateLimitedSnapshot(
                 reason: reason,
-                planName: credentials.planName,
+                planName: resolvedPlanName,
+                accountIdentifier: resolvedAccount,
                 localStats: localStats,
                 now: now
             )
@@ -132,7 +163,8 @@ public final class ClaudeProvider: UsageProvider, Sendable {
         default:
             return makeFallbackSnapshot(
                 reason: "Claude API error (HTTP \(response.statusCode))",
-                planName: credentials.planName,
+                planName: resolvedPlanName,
+                accountIdentifier: resolvedAccount,
                 localStats: localStats,
                 now: now
             )
@@ -198,22 +230,65 @@ public final class ClaudeProvider: UsageProvider, Sendable {
     }
 
     static func formatPlanName(_ subscriptionType: String?) -> String? {
-        guard let subscriptionType else { return nil }
-        let trimmed = subscriptionType.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
+        formatPlanName(subscriptionType: subscriptionType, rateLimitTier: nil)
+    }
 
-        switch trimmed.lowercased() {
-        case "max": return "Max"
-        case "pro": return "Pro"
-        case "team": return "Team"
-        case "enterprise": return "Enterprise"
-        case "free": return "Free"
-        default:
-            if trimmed == trimmed.lowercased() {
-                return trimmed.replacingOccurrences(of: "_", with: " ").capitalized
-            }
-            return trimmed
+    static func formatPlanName(
+        subscriptionType: String?,
+        rateLimitTier: String?
+    ) -> String? {
+        let sub = subscriptionType?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let tier = rateLimitTier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let subLower = sub.lowercased()
+        let tierLower = tier.lowercased()
+
+        guard !subLower.isEmpty || !tierLower.isEmpty else { return nil }
+
+        if subLower.contains("ultra") || tierLower.contains("ultra") {
+            return "Ultra"
         }
+
+        if let multiplier = extractMultiplier(from: tierLower) ?? extractMultiplier(from: subLower) {
+            if subLower.contains("pro") && !tierLower.contains("max") {
+                return "Pro (\(multiplier)x)"
+            }
+            return "Max (\(multiplier)x)"
+        }
+
+        if !subLower.isEmpty {
+            switch subLower {
+            case "max": return "Max"
+            case "pro": return "Pro"
+            case "team": return "Team"
+            case "enterprise": return "Enterprise"
+            case "free": return "Free"
+            default:
+                if sub == subLower {
+                    return sub.replacingOccurrences(of: "_", with: " ").capitalized
+                }
+                return sub
+            }
+        }
+
+        if tierLower.contains("max") { return "Max" }
+        if tierLower.contains("pro") { return "Pro" }
+        if tierLower.contains("team") { return "Team" }
+        if tierLower.contains("enterprise") { return "Enterprise" }
+        if tierLower.contains("free") { return "Free" }
+        return tier.replacingOccurrences(of: "_", with: " ").capitalized
+    }
+
+    private static func extractMultiplier(from text: String) -> Int? {
+        guard !text.isEmpty else { return nil }
+        let tokens = text.split { !$0.isLetter && !$0.isNumber }
+        for token in tokens {
+            guard token.count >= 2, token.last == "x" else { continue }
+            let digits = token.dropLast()
+            if let value = Int(digits), value > 1 {
+                return value
+            }
+        }
+        return nil
     }
 
     static func formatLocalModelName(_ modelID: String) -> String {
@@ -254,6 +329,7 @@ public final class ClaudeProvider: UsageProvider, Sendable {
     private func buildLiveSnapshot(
         from payload: ClaudeUsageResponse,
         planName: String?,
+        accountIdentifier: String?,
         localStats: LocalUsageStats?,
         now: Date
     ) -> ProviderUsageSnapshot {
@@ -339,7 +415,7 @@ public final class ClaudeProvider: UsageProvider, Sendable {
             status: status,
             source: .liveAPI,
             planName: planName,
-            accountIdentifier: nil,
+            accountIdentifier: accountIdentifier,
             primaryWindow: primaryWindow,
             secondaryWindow: secondaryWindow,
             modelBreakdowns: breakdowns,
@@ -353,6 +429,7 @@ public final class ClaudeProvider: UsageProvider, Sendable {
     private func makeRateLimitedSnapshot(
         reason: String,
         planName: String?,
+        accountIdentifier: String?,
         localStats: LocalUsageStats?,
         now: Date
     ) -> ProviderUsageSnapshot {
@@ -362,7 +439,7 @@ public final class ClaudeProvider: UsageProvider, Sendable {
                 status: .stale(reason: reason),
                 source: .cached,
                 planName: previous.planName ?? planName,
-                accountIdentifier: previous.accountIdentifier,
+                accountIdentifier: previous.accountIdentifier ?? accountIdentifier,
                 primaryWindow: previous.primaryWindow,
                 secondaryWindow: previous.secondaryWindow,
                 modelBreakdowns: previous.modelBreakdowns,
@@ -378,6 +455,7 @@ public final class ClaudeProvider: UsageProvider, Sendable {
             status: .stale(reason: reason),
             source: localStats != nil ? .localLogs : .none,
             planName: planName,
+            accountIdentifier: accountIdentifier,
             modelBreakdowns: localStats?.perModel ?? [],
             localStats: localStats,
             fetchedAt: now,
@@ -388,6 +466,7 @@ public final class ClaudeProvider: UsageProvider, Sendable {
     private func makeFallbackSnapshot(
         reason: String,
         planName: String?,
+        accountIdentifier: String?,
         localStats: LocalUsageStats?,
         now: Date
     ) -> ProviderUsageSnapshot {
@@ -397,6 +476,7 @@ public final class ClaudeProvider: UsageProvider, Sendable {
                 status: .healthy,
                 source: .localLogs,
                 planName: planName,
+                accountIdentifier: accountIdentifier,
                 modelBreakdowns: localStats.perModel,
                 localStats: localStats,
                 fetchedAt: now,
@@ -409,10 +489,48 @@ public final class ClaudeProvider: UsageProvider, Sendable {
             status: .unavailable(reason: reason),
             source: .none,
             planName: planName,
+            accountIdentifier: accountIdentifier,
             localStats: nil,
             fetchedAt: now,
             statusMessage: reason
         )
+    }
+
+    // MARK: - Once-Per-Boot Static Plan & Account Metadata
+
+    private func resolveBootMetadata(
+        credentials: OAuthCredentials?
+    ) async -> (planName: String?, accountIdentifier: String?) {
+        let existing = state.bootMetadata()
+        if existing.didProbe {
+            return (existing.planName ?? credentials?.planName, existing.accountIdentifier)
+        }
+
+        var resolvedPlan = existing.planName ?? credentials?.planName
+        var resolvedAccount = existing.accountIdentifier
+
+        if let processRunner,
+           let executable = cliResolver.resolve(executableName: "claude") {
+            if let output = try? await processRunner.run(
+                executableURL: executable,
+                arguments: ["auth", "status"],
+                timeout: 4.0
+            ), output.exitCode == 0,
+               let authStatus = try? JSONDecoder().decode(ClaudeAuthStatusPayload.self, from: output.stdout) {
+                let cliTier = authStatus.planTier ?? authStatus.rateLimitTier
+                let mergedTier = cliTier ?? credentials?.rateLimitTier
+                let mergedSub = authStatus.subscriptionType ?? credentials?.subscriptionType
+                if let formatted = Self.formatPlanName(subscriptionType: mergedSub, rateLimitTier: mergedTier) {
+                    resolvedPlan = formatted
+                }
+                if let email = authStatus.email?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
+                    resolvedAccount = email
+                }
+            }
+        }
+
+        state.recordBootMetadata(planName: resolvedPlan, accountIdentifier: resolvedAccount)
+        return (resolvedPlan, resolvedAccount)
     }
 
     // MARK: - Credentials Lookup
@@ -485,7 +603,11 @@ public final class ClaudeProvider: UsageProvider, Sendable {
         return OAuthCredentials(
             accessToken: rawToken,
             expiresAt: expiresAt,
-            planName: formatPlanName(oauth.resolvedSubscriptionType),
+            subscriptionType: oauth.resolvedSubscriptionType,
+            planName: formatPlanName(
+                subscriptionType: oauth.resolvedSubscriptionType,
+                rateLimitTier: oauth.resolvedRateLimitTier
+            ),
             rateLimitTier: oauth.resolvedRateLimitTier
         )
     }
@@ -494,26 +616,66 @@ public final class ClaudeProvider: UsageProvider, Sendable {
 
     private func loadLocalStats(now: Date) -> LocalUsageStats? {
         let claudeDir = homeDirectory.appendingPathComponent(".claude", isDirectory: true)
-        let cacheStats = loadStatsCache(at: claudeDir.appendingPathComponent("stats-cache.json"), now: now)
+        let statsCacheURL = claudeDir.appendingPathComponent("stats-cache.json")
+        let projectsDir = claudeDir.appendingPathComponent("projects", isDirectory: true)
+
+        let oneEightyDaysAgo = now.addingTimeInterval(-Self.oneEightyDaysInterval)
+        let jsonlFiles = fileSystem.listFiles(
+            under: projectsDir,
+            matchingExtension: "jsonl",
+            modifiedSince: oneEightyDaysAgo,
+            maxFiles: Self.maxProjectJSONLFiles
+        )
+        let statsCacheMtime = fileSystem.fileExists(at: statsCacheURL)
+            ? fileSystem.modificationDate(at: statsCacheURL)
+            : nil
+        let fileSignature = jsonlFiles.map { url in
+            FileStamp(
+                path: url.standardizedFileURL.path,
+                modifiedAt: fileSystem.modificationDate(at: url)
+            )
+        }
+        let dayKey = DailyActivityPoint.dateKey(for: now, calendar: Calendar.current)
+
+        if let hit = state.cachedLocalStats(
+            at: now,
+            dayKey: dayKey,
+            statsCacheMtime: statsCacheMtime,
+            fileSignature: fileSignature,
+            ttl: Self.localStatsCacheTTL
+        ) {
+            return hit
+        }
+
+        let cacheStats = loadStatsCache(at: statsCacheURL, now: now)
         let jsonlStats = loadProjectsJSONLStats(
-            under: claudeDir.appendingPathComponent("projects", isDirectory: true),
+            files: jsonlFiles,
+            projectsDirectory: projectsDir,
             now: now
         )
 
+        let resolved: LocalUsageStats?
         switch (jsonlStats, cacheStats) {
         case (nil, nil):
-            return nil
+            resolved = nil
         case (let jsonl?, nil):
-            return jsonl
+            resolved = jsonl
         case (nil, let cache?):
-            return cache
+            resolved = cache
         case (let jsonl?, let cache?):
             let useJSONLTokens = jsonl.totalTokensLast7Days > 0
             let mergedDaily = Self.mergeDailyActivity(
                 jsonl: jsonl.dailyActivity,
                 cache: cache.dailyActivity
             )
-            return LocalUsageStats(
+            let mergedHourly = Self.mergeHourlyActivity(
+                jsonl: jsonl.hourlyActivity,
+                cache: cache.hourlyActivity
+            )
+            let mergedLongestSession = [jsonl.longestSessionSeconds, cache.longestSessionSeconds]
+                .compactMap { $0 }
+                .max()
+            resolved = LocalUsageStats(
                 sessionsToday: max(jsonl.sessionsToday, cache.sessionsToday),
                 sessionsLast7Days: max(jsonl.sessionsLast7Days, cache.sessionsLast7Days),
                 totalTokensToday: max(jsonl.totalTokensToday, cache.totalTokensToday),
@@ -524,9 +686,51 @@ public final class ClaudeProvider: UsageProvider, Sendable {
                 lastActivityAt: [jsonl.lastActivityAt, cache.lastActivityAt].compactMap { $0 }.max(),
                 perModel: !jsonl.perModel.isEmpty ? jsonl.perModel : cache.perModel,
                 dailyActivity: mergedDaily,
-                topProjects: jsonl.topProjects
+                topProjects: jsonl.topProjects,
+                cacheWriteTokensLast7Days: useJSONLTokens ? jsonl.cacheWriteTokensLast7Days : cache.cacheWriteTokensLast7Days,
+                totalInputTokensAllTime: Self.maxOptional(jsonl.totalInputTokensAllTime, cache.totalInputTokensAllTime),
+                totalOutputTokensAllTime: Self.maxOptional(jsonl.totalOutputTokensAllTime, cache.totalOutputTokensAllTime),
+                totalCacheReadTokensAllTime: Self.maxOptional(jsonl.totalCacheReadTokensAllTime, cache.totalCacheReadTokensAllTime),
+                totalCacheWriteTokensAllTime: Self.maxOptional(jsonl.totalCacheWriteTokensAllTime, cache.totalCacheWriteTokensAllTime),
+                totalSessionsAllTime: Self.maxOptional(jsonl.totalSessionsAllTime, cache.totalSessionsAllTime),
+                longestSessionSeconds: mergedLongestSession,
+                hourlyActivity: mergedHourly
             )
         }
+
+        state.storeCachedLocalStats(
+            CachedLocalStats(
+                computedAt: now,
+                dayKey: dayKey,
+                statsCacheMtime: statsCacheMtime,
+                fileSignature: fileSignature,
+                stats: resolved
+            )
+        )
+        return resolved
+    }
+
+    private static func maxOptional(_ lhs: Int?, _ rhs: Int?) -> Int? {
+        switch (lhs, rhs) {
+        case let (.some(a), .some(b)): max(a, b)
+        case let (.some(a), .none): a
+        case let (.none, .some(b)): b
+        case (.none, .none): nil
+        }
+    }
+
+    private static func mergeHourlyActivity(
+        jsonl: [Int: Int],
+        cache: [Int: Int]
+    ) -> [Int: Int] {
+        var merged: [Int: Int] = [:]
+        for (hour, count) in cache where (0...23).contains(hour) && count > 0 {
+            merged[hour] = count
+        }
+        for (hour, count) in jsonl where (0...23).contains(hour) && count > 0 {
+            merged[hour] = max(merged[hour] ?? 0, count)
+        }
+        return merged
     }
 
     private static func mergeDailyActivity(
@@ -642,19 +846,23 @@ public final class ClaudeProvider: UsageProvider, Sendable {
 
         var totalInput = 0
         var totalOutput = 0
-        var totalCached = 0
+        var totalCacheRead = 0
+        var totalCacheWrite = 0
         var perModel: [ModelBreakdown] = []
 
         for (modelID, usage) in cache.resolvedModelUsage {
             let input = max(0, usage.resolvedInputTokens)
             let output = max(0, usage.resolvedOutputTokens)
-            let cached = max(0, usage.resolvedCacheReadTokens + usage.resolvedCacheCreationTokens)
+            let cacheRead = max(0, usage.resolvedCacheReadTokens)
+            let cacheWrite = max(0, usage.resolvedCacheCreationTokens)
+            let cachedCombined = cacheRead + cacheWrite
             let requests = usage.resolvedTotalRequests
             totalInput += input
             totalOutput += output
-            totalCached += cached
+            totalCacheRead += cacheRead
+            totalCacheWrite += cacheWrite
 
-            if input + output + cached > 0 || (requests ?? 0) > 0 {
+            if input + output + cachedCombined > 0 || (requests ?? 0) > 0 {
                 perModel.append(
                     ModelBreakdown(
                         id: modelID,
@@ -663,7 +871,7 @@ public final class ClaudeProvider: UsageProvider, Sendable {
                         resetsAt: nil,
                         inputTokens: input,
                         outputTokens: output,
-                        cachedTokens: cached,
+                        cachedTokens: cachedCombined,
                         reasoningTokens: nil,
                         requestCount: requests
                     )
@@ -692,8 +900,13 @@ public final class ClaudeProvider: UsageProvider, Sendable {
             }
             .sorted { $0.id < $1.id }
 
-        let modelTotalTokens = totalInput + totalOutput + totalCached
+        let modelTotalTokens = totalInput + totalOutput + totalCacheRead + totalCacheWrite
         let totalTokens7d = modelTotalTokens > 0 ? modelTotalTokens : tokensFromDaily7d
+        let allDailySessions = dailyPoints.reduce(0) { $0 + $1.sessions }
+        let allTimeSessionsCandidate = max(cache.totalSessions ?? 0, allDailySessions)
+        let totalSessionsAllTime: Int? = allTimeSessionsCandidate > 0 ? allTimeSessionsCandidate : nil
+        let longestSessionSeconds = cache.longestSession?.resolvedDurationSeconds
+        let hourlyActivity = cache.resolvedHourCounts
 
         let lastActivity: Date? = cache.resolvedLastUpdatedDate
             ?? latestDailyDate
@@ -705,6 +918,8 @@ public final class ClaudeProvider: UsageProvider, Sendable {
             || totalTokens7d > 0
             || !perModel.isEmpty
             || !dailyPoints.isEmpty
+            || longestSessionSeconds != nil
+            || !hourlyActivity.isEmpty
             || (cache.totalMessages ?? 0) > 0
 
         guard hasAnyData else { return nil }
@@ -716,24 +931,30 @@ public final class ClaudeProvider: UsageProvider, Sendable {
             totalTokensLast7Days: totalTokens7d,
             inputTokensLast7Days: totalInput,
             outputTokensLast7Days: totalOutput,
-            cachedTokensLast7Days: totalCached,
+            cachedTokensLast7Days: totalCacheRead,
             lastActivityAt: lastActivity,
             perModel: perModel,
             dailyActivity: dailyPoints,
-            topProjects: []
+            topProjects: [],
+            cacheWriteTokensLast7Days: totalCacheWrite,
+            totalInputTokensAllTime: modelTotalTokens > 0 ? totalInput : nil,
+            totalOutputTokensAllTime: modelTotalTokens > 0 ? totalOutput : nil,
+            totalCacheReadTokensAllTime: modelTotalTokens > 0 ? totalCacheRead : nil,
+            totalCacheWriteTokensAllTime: modelTotalTokens > 0 ? totalCacheWrite : nil,
+            totalSessionsAllTime: totalSessionsAllTime,
+            longestSessionSeconds: longestSessionSeconds,
+            hourlyActivity: hourlyActivity
         )
     }
 
-    private func loadProjectsJSONLStats(under projectsDirectory: URL, now: Date) -> LocalUsageStats? {
-        let sevenDaysAgo = now.addingTimeInterval(-Self.sevenDaysInterval)
-        let ninetyDaysAgo = now.addingTimeInterval(-Self.ninetyDaysInterval)
-        let files = fileSystem.listFiles(
-            under: projectsDirectory,
-            matchingExtension: "jsonl",
-            modifiedSince: ninetyDaysAgo,
-            maxFiles: Self.maxProjectJSONLFiles
-        )
+    private func loadProjectsJSONLStats(
+        files: [URL],
+        projectsDirectory: URL,
+        now: Date
+    ) -> LocalUsageStats? {
         guard !files.isEmpty else { return nil }
+        let sevenDaysAgo = now.addingTimeInterval(-Self.sevenDaysInterval)
+        let oneEightyDaysAgo = now.addingTimeInterval(-Self.oneEightyDaysInterval)
 
         let calendar = Calendar.current
         let decoder = JSONDecoder()
@@ -755,10 +976,18 @@ public final class ClaudeProvider: UsageProvider, Sendable {
 
         var sessionsToday: Set<String> = []
         var sessionsLast7Days: Set<String> = []
+        var sessionsAllScanned: Set<String> = []
         var totalTokensToday = 0
         var inputLast7Days = 0
         var outputLast7Days = 0
-        var cachedLast7Days = 0
+        var cacheReadLast7Days = 0
+        var cacheWriteLast7Days = 0
+        var inputAllScanned = 0
+        var outputAllScanned = 0
+        var cacheReadAllScanned = 0
+        var cacheWriteAllScanned = 0
+        var longestSessionSeconds: TimeInterval?
+        var hourlyActivity: [Int: Int] = [:]
         var lastActivityAt: Date?
         var modelTotals: [String: ModelAccumulator] = [:]
         var dailyBuckets: [String: DayBucket] = [:]
@@ -781,6 +1010,8 @@ public final class ClaudeProvider: UsageProvider, Sendable {
             var dedupedByMessageID: [String: ParsedAssistantEntry] = [:]
             var unkeyedEntries: [ParsedAssistantEntry] = []
             var discoveredFileCwd: String?
+            var fileFirstTimestamp: Date?
+            var fileLastTimestamp: Date?
 
             let rawText = String(decoding: data, as: UTF8.self)
             for rawLine in rawText.split(whereSeparator: \.isNewline) {
@@ -796,15 +1027,31 @@ public final class ClaudeProvider: UsageProvider, Sendable {
                     discoveredFileCwd = lineCwd
                 }
 
+                let explicitTimestamp = Self.parseISO8601Date(entry.timestamp)
+                if let explicitTimestamp,
+                   explicitTimestamp >= oneEightyDaysAgo,
+                   explicitTimestamp <= now.addingTimeInterval(300) {
+                    if let first = fileFirstTimestamp {
+                        fileFirstTimestamp = min(first, explicitTimestamp)
+                    } else {
+                        fileFirstTimestamp = explicitTimestamp
+                    }
+                    if let last = fileLastTimestamp {
+                        fileLastTimestamp = max(last, explicitTimestamp)
+                    } else {
+                        fileLastTimestamp = explicitTimestamp
+                    }
+                }
+
                 guard entry.type == "assistant",
                       let message = entry.message,
                       let usage = message.usage else {
                     continue
                 }
 
-                let timestamp = Self.parseISO8601Date(entry.timestamp) ?? fileFallbackDate
+                let timestamp = explicitTimestamp ?? fileFallbackDate
                 if let timestamp {
-                    guard timestamp >= ninetyDaysAgo, timestamp <= now.addingTimeInterval(300) else {
+                    guard timestamp >= oneEightyDaysAgo, timestamp <= now.addingTimeInterval(300) else {
                         continue
                     }
                 }
@@ -813,8 +1060,7 @@ public final class ClaudeProvider: UsageProvider, Sendable {
                 let output = max(0, usage.outputTokens ?? 0)
                 let cacheRead = max(0, usage.cacheReadInputTokens ?? 0)
                 let cacheCreate = max(0, usage.cacheCreationInputTokens ?? 0)
-                let cached = cacheRead + cacheCreate
-                let total = input + output + cached
+                let total = input + output + cacheRead + cacheCreate
                 guard total > 0 else { continue }
 
                 let sessionKey = (entry.sessionId?.isEmpty == false ? entry.sessionId! : defaultSessionKey)
@@ -826,7 +1072,8 @@ public final class ClaudeProvider: UsageProvider, Sendable {
                     timestamp: timestamp,
                     inputTokens: input,
                     outputTokens: output,
-                    cachedTokens: cached
+                    cacheReadTokens: cacheRead,
+                    cacheWriteTokens: cacheCreate
                 )
 
                 if let msgID = message.id, !msgID.isEmpty {
@@ -842,9 +1089,21 @@ public final class ClaudeProvider: UsageProvider, Sendable {
                 }
             }
 
+            if let first = fileFirstTimestamp, let last = fileLastTimestamp {
+                let span = last.timeIntervalSince(first)
+                if span > 0 && span <= 90 * 86_400 {
+                    longestSessionSeconds = longestSessionSeconds.map { max($0, span) } ?? span
+                }
+            }
+
             let allFileEntries = unkeyedEntries + Array(dedupedByMessageID.values)
             for item in allFileEntries {
                 foundAnyEntry = true
+                sessionsAllScanned.insert(item.sessionKey)
+                inputAllScanned += item.inputTokens
+                outputAllScanned += item.outputTokens
+                cacheReadAllScanned += item.cacheReadTokens
+                cacheWriteAllScanned += item.cacheWriteTokens
 
                 // Strict 7-day and today counters
                 let isWithin7d: Bool
@@ -856,7 +1115,13 @@ public final class ClaudeProvider: UsageProvider, Sendable {
                         totalTokensToday += item.totalTokens
                     }
 
-                    // Daily activity bucketing across full 90d window
+                    // Hourly activity (local calendar hour 0...23)
+                    let hour = calendar.component(.hour, from: timestamp)
+                    if (0...23).contains(hour) {
+                        hourlyActivity[hour, default: 0] += 1
+                    }
+
+                    // Daily activity bucketing across full 180d window
                     let dayStart = calendar.startOfDay(for: timestamp)
                     let dayKey = DailyActivityPoint.dateKey(for: dayStart, calendar: calendar)
                     var bucket = dailyBuckets[dayKey] ?? DayBucket(date: dayStart)
@@ -872,18 +1137,19 @@ public final class ClaudeProvider: UsageProvider, Sendable {
                     sessionsLast7Days.insert(item.sessionKey)
                     inputLast7Days += item.inputTokens
                     outputLast7Days += item.outputTokens
-                    cachedLast7Days += item.cachedTokens
+                    cacheReadLast7Days += item.cacheReadTokens
+                    cacheWriteLast7Days += item.cacheWriteTokens
                 }
 
-                // Per-model breakdown across full scanned 90d history
+                // Per-model breakdown across full scanned 180d history
                 var acc = modelTotals[item.modelID] ?? ModelAccumulator()
                 acc.inputTokens += item.inputTokens
                 acc.outputTokens += item.outputTokens
-                acc.cachedTokens += item.cachedTokens
+                acc.cachedTokens += item.cacheReadTokens + item.cacheWriteTokens
                 acc.requestCount += 1
                 modelTotals[item.modelID] = acc
 
-                // Project activity attribution across full scanned 90d history
+                // Project activity attribution across full scanned 180d history
                 let resolvedProject: (name: String, path: String)?
                 if let cwd = item.projectCwd ?? discoveredFileCwd {
                     let name = URL(fileURLWithPath: cwd).lastPathComponent
@@ -965,7 +1231,8 @@ public final class ClaudeProvider: UsageProvider, Sendable {
             }
             .prefix(Self.maxTopProjects)
 
-        let totalLast7Days = inputLast7Days + outputLast7Days + cachedLast7Days
+        let totalLast7Days = inputLast7Days + outputLast7Days + cacheReadLast7Days + cacheWriteLast7Days
+        let totalAllScanned = inputAllScanned + outputAllScanned + cacheReadAllScanned + cacheWriteAllScanned
         return LocalUsageStats(
             sessionsToday: sessionsToday.count,
             sessionsLast7Days: sessionsLast7Days.count,
@@ -973,11 +1240,19 @@ public final class ClaudeProvider: UsageProvider, Sendable {
             totalTokensLast7Days: totalLast7Days,
             inputTokensLast7Days: inputLast7Days,
             outputTokensLast7Days: outputLast7Days,
-            cachedTokensLast7Days: cachedLast7Days,
+            cachedTokensLast7Days: cacheReadLast7Days,
             lastActivityAt: lastActivityAt,
             perModel: perModel,
             dailyActivity: dailyPoints,
-            topProjects: Array(topProjects)
+            topProjects: Array(topProjects),
+            cacheWriteTokensLast7Days: cacheWriteLast7Days,
+            totalInputTokensAllTime: totalAllScanned > 0 ? inputAllScanned : nil,
+            totalOutputTokensAllTime: totalAllScanned > 0 ? outputAllScanned : nil,
+            totalCacheReadTokensAllTime: totalAllScanned > 0 ? cacheReadAllScanned : nil,
+            totalCacheWriteTokensAllTime: totalAllScanned > 0 ? cacheWriteAllScanned : nil,
+            totalSessionsAllTime: sessionsAllScanned.isEmpty ? nil : sessionsAllScanned.count,
+            longestSessionSeconds: longestSessionSeconds,
+            hourlyActivity: hourlyActivity
         )
     }
 
@@ -1091,6 +1366,7 @@ private extension ClaudeProvider {
     struct OAuthCredentials: Sendable {
         let accessToken: String
         let expiresAt: Date?
+        let subscriptionType: String?
         let planName: String?
         let rateLimitTier: String?
 
@@ -1100,6 +1376,27 @@ private extension ClaudeProvider {
         }
     }
 
+    struct ClaudeAuthStatusPayload: Decodable {
+        let loggedIn: Bool?
+        let email: String?
+        let subscriptionType: String?
+        let planTier: String?
+        let rateLimitTier: String?
+    }
+
+    struct FileStamp: Sendable, Equatable {
+        let path: String
+        let modifiedAt: Date?
+    }
+
+    struct CachedLocalStats: Sendable {
+        let computedAt: Date
+        let dayKey: String
+        let statsCacheMtime: Date?
+        let fileSignature: [FileStamp]
+        let stats: LocalUsageStats?
+    }
+
     final class StateBox: @unchecked Sendable {
         private let lock = NSLock()
         private var cachedCredentials: OAuthCredentials?
@@ -1107,6 +1404,55 @@ private extension ClaudeProvider {
         private var cachedLiveSnapshot: ProviderUsageSnapshot?
         private var rateLimitedUntil: Date?
         private var rateLimitReason: String?
+        private var localStatsCache: CachedLocalStats?
+        private var cachedPlanName: String?
+        private var cachedAccountIdentifier: String?
+        private var didProbeBootMetadata = false
+
+        func bootMetadata() -> (didProbe: Bool, planName: String?, accountIdentifier: String?) {
+            lock.withLock {
+                (didProbeBootMetadata, cachedPlanName, cachedAccountIdentifier)
+            }
+        }
+
+        func recordBootMetadata(planName: String?, accountIdentifier: String?) {
+            lock.withLock {
+                didProbeBootMetadata = true
+                if let planName, !planName.isEmpty {
+                    cachedPlanName = planName
+                }
+                if let accountIdentifier, !accountIdentifier.isEmpty {
+                    cachedAccountIdentifier = accountIdentifier
+                }
+            }
+        }
+
+        func cachedLocalStats(
+            at now: Date,
+            dayKey: String,
+            statsCacheMtime: Date?,
+            fileSignature: [FileStamp],
+            ttl: TimeInterval
+        ) -> LocalUsageStats?? {
+            lock.withLock {
+                guard let cached = localStatsCache else { return nil }
+                let age = now.timeIntervalSince(cached.computedAt)
+                guard age >= 0,
+                      age < ttl,
+                      cached.dayKey == dayKey,
+                      cached.statsCacheMtime == statsCacheMtime,
+                      cached.fileSignature == fileSignature else {
+                    return nil
+                }
+                return .some(cached.stats)
+            }
+        }
+
+        func storeCachedLocalStats(_ entry: CachedLocalStats) {
+            lock.withLock {
+                localStatsCache = entry
+            }
+        }
 
         func isKeychainDenied() -> Bool {
             lock.withLock { keychainDenied }
@@ -1317,6 +1663,8 @@ private extension ClaudeProvider {
         let dailyActivities: [DailyActivityEntry]
         let dailyModelTokens: [DailyModelTokensEntry]?
         let resolvedModelUsage: [String: ModelUsageEntry]
+        let longestSession: LongestSessionEntry?
+        let resolvedHourCounts: [Int: Int]
 
         enum CodingKeys: String, CodingKey {
             case totalSessions
@@ -1326,6 +1674,8 @@ private extension ClaudeProvider {
             case dailyActivity
             case dailyModelTokens
             case modelUsage
+            case longestSession
+            case hourCounts
         }
 
         init(from decoder: Decoder) throws {
@@ -1335,6 +1685,7 @@ private extension ClaudeProvider {
             self.lastUpdated = try container.decodeIfPresent(FlexibleTimestamp.self, forKey: .lastUpdated)
             self.lastComputedDate = try container.decodeIfPresent(String.self, forKey: .lastComputedDate)
             self.dailyModelTokens = try container.decodeIfPresent([DailyModelTokensEntry].self, forKey: .dailyModelTokens)
+            self.longestSession = try? container.decodeIfPresent(LongestSessionEntry.self, forKey: .longestSession)
 
             if let array = try? container.decodeIfPresent([DailyActivityEntry].self, forKey: .dailyActivity) {
                 self.dailyActivities = array
@@ -1359,6 +1710,17 @@ private extension ClaudeProvider {
             } else {
                 self.resolvedModelUsage = [:]
             }
+
+            var parsedHours: [Int: Int] = [:]
+            if let strDict = try? container.decodeIfPresent([String: Int].self, forKey: .hourCounts) {
+                for (rawHour, count) in strDict where count > 0 {
+                    if let hour = Int(rawHour.trimmingCharacters(in: .whitespacesAndNewlines)),
+                       (0...23).contains(hour) {
+                        parsedHours[hour] = max(parsedHours[hour] ?? 0, count)
+                    }
+                }
+            }
+            self.resolvedHourCounts = parsedHours
         }
 
         var resolvedLastUpdatedDate: Date? {
@@ -1374,6 +1736,37 @@ private extension ClaudeProvider {
             if let lastComputedDate {
                 return ClaudeProvider.parseISO8601Date(lastComputedDate)
                     ?? ClaudeProvider.parseDayKey(lastComputedDate, calendar: Calendar.current)
+            }
+            return nil
+        }
+    }
+
+    struct LongestSessionEntry: Decodable {
+        let duration: Double?
+        let durationMs: Double?
+        let durationMsSnake: Double?
+        let durationSeconds: Double?
+        let durationSecondsSnake: Double?
+
+        enum CodingKeys: String, CodingKey {
+            case duration
+            case durationMs
+            case durationMsSnake = "duration_ms"
+            case durationSeconds
+            case durationSecondsSnake = "duration_seconds"
+        }
+
+        var resolvedDurationSeconds: TimeInterval? {
+            if let ms = durationMs ?? durationMsSnake, ms > 0 {
+                let secs = ms / 1_000.0
+                return secs <= 365 * 86_400 ? secs : nil
+            }
+            if let secs = durationSeconds ?? durationSecondsSnake, secs > 0 {
+                return secs <= 365 * 86_400 ? secs : nil
+            }
+            if let raw = duration, raw > 0 {
+                let secs = raw > 10_000_000 ? raw / 1_000.0 : raw
+                return secs <= 365 * 86_400 ? secs : nil
             }
             return nil
         }
@@ -1481,9 +1874,10 @@ private extension ClaudeProvider {
         let timestamp: Date?
         let inputTokens: Int
         let outputTokens: Int
-        let cachedTokens: Int
+        let cacheReadTokens: Int
+        let cacheWriteTokens: Int
 
-        var totalTokens: Int { inputTokens + outputTokens + cachedTokens }
+        var totalTokens: Int { inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens }
     }
 
     struct ModelAccumulator {

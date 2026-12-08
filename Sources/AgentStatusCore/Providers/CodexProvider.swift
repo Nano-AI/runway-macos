@@ -7,9 +7,10 @@ public final class CodexProvider: UsageProvider {
     public let id: ProviderID = .codex
 
     private static let whamUsageURL = URL(string: "https://chatgpt.com/backend-api/wham/usage")!
-    private static let maxSessionFiles = 180
+    private static let maxSessionFiles = 250
     private static let sevenDayLookbackSeconds: TimeInterval = 7 * 86_400
-    private static let historyLookbackSeconds: TimeInterval = 90 * 86_400
+    private static let historyLookbackSeconds: TimeInterval = 180 * 86_400
+    private static let maxRealisticSessionDurationSeconds: TimeInterval = 30 * 86_400
     private static let maxTopProjects = 10
 
     private let httpClient: any HTTPClient
@@ -417,11 +418,11 @@ public final class CodexProvider: UsageProvider {
     private func scanLocalSessions(codexHome: URL, now: Date) -> LocalSessionScanResult {
         let sessionsDir = codexHome.appendingPathComponent("sessions", isDirectory: true)
         let cutoff7d = now.addingTimeInterval(-Self.sevenDayLookbackSeconds)
-        let cutoff90d = now.addingTimeInterval(-Self.historyLookbackSeconds)
+        let cutoff180d = now.addingTimeInterval(-Self.historyLookbackSeconds)
         let files = fileSystem.listFiles(
             under: sessionsDir,
             matchingExtension: "jsonl",
-            modifiedSince: cutoff90d,
+            modifiedSince: cutoff180d,
             maxFiles: Self.maxSessionFiles
         )
 
@@ -434,12 +435,19 @@ public final class CodexProvider: UsageProvider {
 
         var sessionsToday = 0
         var sessionsLast7Days = 0
-        var sessionsLast90Days = 0
+        var sessionsLast180Days = 0
         var totalTokensToday = 0
         var totalTokensLast7Days = 0
         var inputTokensLast7Days = 0
         var outputTokensLast7Days = 0
         var cachedTokensLast7Days = 0
+        var cacheWriteTokensLast7Days = 0
+        var totalInputTokensAllTime = 0
+        var totalOutputTokensAllTime = 0
+        var totalCacheReadTokensAllTime = 0
+        var totalCacheWriteTokensAllTime = 0
+        var longestSessionSeconds: TimeInterval?
+        var hourlyActivity: [Int: Int] = [:]
         var lastActivityAt: Date?
         var perModelMap: [String: ModelAccumulator] = [:]
         var dailyMap: [String: DayAccumulator] = [:]
@@ -459,7 +467,9 @@ public final class CodexProvider: UsageProvider {
             var sessionCwd: String?
             var finalTokenUsage: CodexTokenUsage?
             var tokenEventCount = 0
+            var fileEarliestTimestamp: Date?
             var fileLatestTimestamp: Date?
+            var fileHourlyCounts: [Int: Int] = [:]
             var sawValidEvent = false
 
             for rawLine in content.split(whereSeparator: \.isNewline) {
@@ -473,8 +483,13 @@ public final class CodexProvider: UsageProvider {
                 sawValidEvent = true
                 let eventDate = Self.parseISO8601Date(entry.timestamp)
                 if let eventDate {
-                    if let current = fileLatestTimestamp {
-                        if eventDate > current { fileLatestTimestamp = eventDate }
+                    if let currentEarliest = fileEarliestTimestamp {
+                        if eventDate < currentEarliest { fileEarliestTimestamp = eventDate }
+                    } else {
+                        fileEarliestTimestamp = eventDate
+                    }
+                    if let currentLatest = fileLatestTimestamp {
+                        if eventDate > currentLatest { fileLatestTimestamp = eventDate }
                     } else {
                         fileLatestTimestamp = eventDate
                     }
@@ -511,6 +526,10 @@ public final class CodexProvider: UsageProvider {
                     if let usage = entry.payload?.info?.totalTokenUsage {
                         finalTokenUsage = usage
                         tokenEventCount += 1
+                        if let eventDate {
+                            let hour = calendar.component(.hour, from: eventDate)
+                            fileHourlyCounts[hour, default: 0] += 1
+                        }
                     }
 
                     if let rateLimits = entry.payload?.rateLimits,
@@ -536,11 +555,11 @@ public final class CodexProvider: UsageProvider {
                 ?? Self.parseSessionPathDate(from: fileURL, calendar: calendar)
                 ?? fileModDate
 
-            if let effectiveDate, effectiveDate < cutoff90d {
+            if let effectiveDate, effectiveDate < cutoff180d {
                 continue
             }
 
-            sessionsLast90Days += 1
+            sessionsLast180Days += 1
             let isWithin7Days = effectiveDate.map { $0 >= cutoff7d } ?? true
             let isToday = effectiveDate.map { calendar.isDate($0, inSameDayAs: now) } ?? false
 
@@ -559,19 +578,48 @@ public final class CodexProvider: UsageProvider {
                 }
             }
 
+            // Track realistic session duration (guarding against negative or corrupted multi-month spans)
+            if let earliest = fileEarliestTimestamp, let latest = fileLatestTimestamp {
+                let duration = latest.timeIntervalSince(earliest)
+                if duration > 0 && duration <= Self.maxRealisticSessionDurationSeconds {
+                    if let existing = longestSessionSeconds {
+                        if duration > existing { longestSessionSeconds = duration }
+                    } else {
+                        longestSessionSeconds = duration
+                    }
+                }
+            }
+
+            // Merge local-calendar hourly activity buckets (fallback to effectiveDate hour if no token_count timestamps)
+            if fileHourlyCounts.isEmpty, let effectiveDate {
+                let hour = calendar.component(.hour, from: effectiveDate)
+                hourlyActivity[hour, default: 0] += 1
+            } else {
+                for (hour, count) in fileHourlyCounts {
+                    hourlyActivity[hour, default: 0] += count
+                }
+            }
+
             var fileTotalTokens = 0
             if let usage = finalTokenUsage {
                 let input = max(0, usage.inputTokens ?? 0)
                 let cached = max(0, usage.cachedInputTokens ?? 0)
+                let cacheWrite = max(0, usage.cacheWriteInputTokens ?? 0)
                 let output = max(0, usage.outputTokens ?? 0)
                 let reasoning = max(0, usage.reasoningOutputTokens ?? 0)
                 let total = max(0, usage.totalTokens ?? (input + output))
                 fileTotalTokens = total
 
+                totalInputTokensAllTime += input
+                totalOutputTokensAllTime += output
+                totalCacheReadTokensAllTime += cached
+                totalCacheWriteTokensAllTime += cacheWrite
+
                 if isWithin7Days {
                     inputTokensLast7Days += input
                     outputTokensLast7Days += output
                     cachedTokensLast7Days += cached
+                    cacheWriteTokensLast7Days += cacheWrite
                     totalTokensLast7Days += total
                 }
                 if isToday {
@@ -685,7 +733,7 @@ public final class CodexProvider: UsageProvider {
                 .prefix(Self.maxTopProjects)
         )
 
-        let stats: LocalUsageStats? = sessionsLast90Days > 0
+        let stats: LocalUsageStats? = sessionsLast180Days > 0
             ? LocalUsageStats(
                 sessionsToday: sessionsToday,
                 sessionsLast7Days: sessionsLast7Days,
@@ -697,7 +745,15 @@ public final class CodexProvider: UsageProvider {
                 lastActivityAt: lastActivityAt,
                 perModel: perModel,
                 dailyActivity: dailyActivity,
-                topProjects: topProjects
+                topProjects: topProjects,
+                cacheWriteTokensLast7Days: cacheWriteTokensLast7Days,
+                totalInputTokensAllTime: totalInputTokensAllTime,
+                totalOutputTokensAllTime: totalOutputTokensAllTime,
+                totalCacheReadTokensAllTime: totalCacheReadTokensAllTime,
+                totalCacheWriteTokensAllTime: totalCacheWriteTokensAllTime,
+                totalSessionsAllTime: sessionsLast180Days,
+                longestSessionSeconds: longestSessionSeconds,
+                hourlyActivity: hourlyActivity
             )
             : nil
 
@@ -814,9 +870,18 @@ public final class CodexProvider: UsageProvider {
         case "enterprise": return "Enterprise"
         case "edu": return "Edu"
         case "go": return "Go"
-        case "prolite", "pro_lite", "pro-lite": return "Pro Lite"
+        case "prolite", "pro_lite", "pro-lite": return "Pro (5x)"
         default:
-            return trimmed.prefix(1).uppercased() + trimmed.dropFirst()
+            let parts = trimmed
+                .replacingOccurrences(of: "_", with: " ")
+                .replacingOccurrences(of: "-", with: " ")
+                .split(whereSeparator: \.isWhitespace)
+            guard !parts.isEmpty else { return nil }
+            return parts
+                .map { word in
+                    word.prefix(1).uppercased() + word.dropFirst()
+                }
+                .joined(separator: " ")
         }
     }
 
@@ -993,6 +1058,7 @@ private struct WhamUsageResponse: Decodable {
 private struct CodexTokenUsage: Decodable {
     let inputTokens: Int?
     let cachedInputTokens: Int?
+    let cacheWriteInputTokens: Int?
     let outputTokens: Int?
     let reasoningOutputTokens: Int?
     let totalTokens: Int?
@@ -1000,6 +1066,7 @@ private struct CodexTokenUsage: Decodable {
     enum CodingKeys: String, CodingKey {
         case inputTokens = "input_tokens"
         case cachedInputTokens = "cached_input_tokens"
+        case cacheWriteInputTokens = "cache_write_input_tokens"
         case outputTokens = "output_tokens"
         case reasoningOutputTokens = "reasoning_output_tokens"
         case totalTokens = "total_tokens"
