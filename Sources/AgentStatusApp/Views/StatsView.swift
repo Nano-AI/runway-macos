@@ -16,31 +16,28 @@ struct StatsView: View {
             filterRow
 
             if stats.totalTokens == 0 && stats.totalSessions == 0 {
-                emptyStatsCard(stats: stats)
+                emptyStatsCard
             } else {
                 contributionHeatmapCard(stats: stats)
-                summaryMetricsStrip(stats: stats)
+                keyStatsGrid(stats: stats)
+                toolShareStrip(stats: stats)
 
-                if !stats.mostUsedModels.isEmpty {
-                    mostUsedModelsCard(stats: stats)
-                }
-
-                if !stats.mostEditedProjects.isEmpty {
-                    mostEditedProjectsCard(stats: stats)
+                if !stats.mostUsedModels.isEmpty || !stats.mostEditedProjects.isEmpty {
+                    bottomTwoColumnSection(stats: stats)
                 }
             }
         }
         .padding(DesignTokens.outerPadding)
     }
 
-    // MARK: - Filter Bar
+    // MARK: - Top Filter Bar (Last 7d | Last 30d | All  +  All | AGY | Codex | Claude)
 
     private var filterRow: some View {
         HStack(spacing: 6) {
             pillGroup {
                 ForEach(StatsTimeRange.allCases) { range in
                     filterPill(
-                        title: range.displayName,
+                        title: timeRangeLabel(range),
                         isSelected: store.statsTimeRange == range
                     ) {
                         withAnimation(DesignTokens.animation(DesignTokens.layoutSpring, reduceMotion: reduceMotion)) {
@@ -64,6 +61,14 @@ struct StatsView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func timeRangeLabel(_ range: StatsTimeRange) -> String {
+        switch range {
+        case .sevenDays: "Last 7d"
+        case .thirtyDays: "Last 30d"
+        case .allTime: "All"
         }
     }
 
@@ -112,11 +117,11 @@ struct StatsView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Contribution Heatmap Card
+    // MARK: - Activity Contribution Graph (Claude Code `/stats` Style)
 
     private func contributionHeatmapCard(stats: AggregatedUsageStats) -> some View {
-        statsCard {
-            VStack(alignment: .leading, spacing: 9) {
+        statsCard(padding: 10) {
+            VStack(alignment: .leading, spacing: 7) {
                 HStack(alignment: .center) {
                     sectionMicroLabel("ACTIVITY")
                     Spacer()
@@ -124,18 +129,6 @@ struct StatsView: View {
                 }
 
                 heatmapGrid(for: stats)
-
-                Rectangle()
-                    .fill(DesignTokens.hairlineColor(colorScheme: colorScheme, contrast: contrast))
-                    .frame(height: 0.5)
-
-                HStack(spacing: 0) {
-                    inlineStat(label: "Active days", value: "\(stats.activeDays)d")
-                    Spacer()
-                    inlineStat(label: "Streak", value: "\(stats.currentStreakDays)d")
-                    Spacer()
-                    inlineStat(label: "Best", value: "\(stats.longestStreakDays)d")
-                }
             }
         }
     }
@@ -192,38 +185,77 @@ struct StatsView: View {
             }
 
         case .thirtyDays:
-            let columns = Array(repeating: GridItem(.flexible(), spacing: 5), count: 10)
-            LazyVGrid(columns: columns, spacing: 5) {
-                ForEach(cells) { cell in
-                    RoundedRectangle(cornerRadius: 4.5, style: .continuous)
-                        .fill(DesignTokens.heatmapColor(level: cell.intensityLevel, colorScheme: colorScheme))
-                        .aspectRatio(1.0, contentMode: .fit)
-                        .help(cellTooltip(cell))
+            VStack(alignment: .leading, spacing: 5) {
+                if let first = cells.first?.date, let last = cells.last?.date {
+                    HStack {
+                        Text(Self.shortDateFormatter.string(from: first))
+                        Spacer()
+                        Text(Self.shortDateFormatter.string(from: last))
+                    }
+                    .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.tertiary)
+                }
+
+                let columns = Array(repeating: GridItem(.flexible(), spacing: 5), count: 10)
+                LazyVGrid(columns: columns, spacing: 5) {
+                    ForEach(cells) { cell in
+                        RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                            .fill(DesignTokens.heatmapColor(level: cell.intensityLevel, colorScheme: colorScheme))
+                            .aspectRatio(1.45, contentMode: .fit)
+                            .help(cellTooltip(cell))
+                    }
                 }
             }
 
         case .allTime:
-            // Classic 12-week x 7-day GitHub / Claude Code square contribution grid
-            let weekCount = max(1, (cells.count + 6) / 7)
-            let cellSize: CGFloat = 15
-            HStack(alignment: .center, spacing: 6) {
-                VStack(alignment: .trailing, spacing: 4) {
+            calendarContributionGrid(cells: cells)
+        }
+    }
+
+    /// Classic Claude Code `/stats` calendar grid: month headers across top, Mon/Wed/Fri
+    /// weekday labels on left, and crisp square emerald cells organized by week column.
+    private func calendarContributionGrid(cells: [ContributionCell]) -> some View {
+        let weeks = buildWeekColumns(from: cells)
+        let monthHeaders = monthHeadersForWeeks(weeks)
+        let cellSize: CGFloat = 13.5
+        let cellGap: CGFloat = 3.5
+
+        return VStack(alignment: .leading, spacing: 4) {
+            // Month headers row aligned with week columns
+            HStack(spacing: 6) {
+                Color.clear
+                    .frame(width: 24, height: 11)
+
+                HStack(spacing: cellGap) {
+                    ForEach(0..<weeks.count, id: \.self) { weekIndex in
+                        Text(monthHeaders[weekIndex] ?? "")
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .frame(width: cellSize, alignment: .leading)
+                    }
+                }
+            }
+
+            // Weekday labels + 7-row square grid
+            HStack(alignment: .top, spacing: 6) {
+                VStack(alignment: .trailing, spacing: cellGap) {
                     ForEach(0..<7, id: \.self) { row in
                         Text(weekdayLabel(forRow: row))
                             .font(.system(size: 8.5, weight: .medium))
                             .foregroundStyle(.tertiary)
-                            .frame(width: 11, height: cellSize, alignment: .trailing)
+                            .frame(width: 24, height: cellSize, alignment: .trailing)
                     }
                 }
 
-                HStack(spacing: 4) {
-                    ForEach(0..<weekCount, id: \.self) { week in
-                        VStack(spacing: 4) {
-                            ForEach(0..<7, id: \.self) { day in
-                                let index = week * 7 + day
-                                if index < cells.count {
-                                    let cell = cells[index]
-                                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                HStack(spacing: cellGap) {
+                    ForEach(0..<weeks.count, id: \.self) { weekIndex in
+                        let column = weeks[weekIndex]
+                        VStack(spacing: cellGap) {
+                            ForEach(0..<7, id: \.self) { dayRow in
+                                if let cell = column[dayRow] {
+                                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
                                         .fill(DesignTokens.heatmapColor(level: cell.intensityLevel, colorScheme: colorScheme))
                                         .frame(width: cellSize, height: cellSize)
                                         .help(cellTooltip(cell))
@@ -236,15 +268,56 @@ struct StatsView: View {
                     }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .center)
         }
+        .frame(maxWidth: .infinity, alignment: .center)
+    }
+
+    private func buildWeekColumns(from cells: [ContributionCell]) -> [[ContributionCell?]] {
+        guard let firstDate = cells.first?.date else { return [] }
+        let calendar = Calendar.current
+        // 0 = Sunday .. 6 = Saturday
+        let leadingPad = max(0, calendar.component(.weekday, from: firstDate) - 1)
+
+        var padded: [ContributionCell?] = Array(repeating: nil, count: leadingPad)
+        padded.append(contentsOf: cells.map { Optional($0) })
+        while padded.count % 7 != 0 {
+            padded.append(nil)
+        }
+
+        var columns: [[ContributionCell?]] = []
+        var idx = 0
+        while idx < padded.count {
+            columns.append(Array(padded[idx..<min(idx + 7, padded.count)]))
+            idx += 7
+        }
+        return columns
+    }
+
+    private func monthHeadersForWeeks(_ weeks: [[ContributionCell?]]) -> [Int: String] {
+        let calendar = Calendar.current
+        var headers: [Int: String] = [:]
+        var lastMonth: Int?
+        var lastLabeledWeek = -3
+
+        for (weekIdx, column) in weeks.enumerated() {
+            guard let firstCell = column.compactMap({ $0 }).first else { continue }
+            let month = calendar.component(.month, from: firstCell.date)
+            if month != lastMonth {
+                if weekIdx - lastLabeledWeek >= 2 {
+                    headers[weekIdx] = Self.shortMonthFormatter.string(from: firstCell.date)
+                    lastLabeledWeek = weekIdx
+                }
+                lastMonth = month
+            }
+        }
+        return headers
     }
 
     private func weekdayLabel(forRow row: Int) -> String {
         switch row {
-        case 1: "M"
-        case 3: "W"
-        case 5: "F"
+        case 1: "Mon"
+        case 3: "Wed"
+        case 5: "Fri"
         default: ""
         }
     }
@@ -266,268 +339,321 @@ struct StatsView: View {
         return parts.joined(separator: " · ")
     }
 
-    private func inlineStat(label: String, value: String) -> some View {
-        HStack(spacing: 4) {
-            Text(label)
-                .font(.system(size: 10.5))
-                .foregroundStyle(.tertiary)
-            Text(value)
-                .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                .foregroundStyle(.primary)
-                .contentTransition(.numericText())
+    // MARK: - Claude Code `/stats` Key Stats 3×2 Grid
+
+    private func keyStatsGrid(stats: AggregatedUsageStats) -> some View {
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 6), count: 3)
+
+        return LazyVGrid(columns: columns, spacing: 6) {
+            statTile(
+                label: "Favorite model",
+                value: shortModelName(stats.favoriteModel?.name) ?? "–",
+                subtitle: stats.favoriteModel?.totalTokens.map { "\(UsageFormatters.formatTokenCount($0)) tok" } ?? "No model data"
+            )
+
+            statTile(
+                label: "Total tokens",
+                value: stats.totalTokens > 0
+                    ? UsageFormatters.formatTokenCount(stats.totalTokens)
+                    : "–",
+                subtitle: tokenMixCaption(stats: stats)
+            )
+
+            statTile(
+                label: "Sessions",
+                value: "\(stats.totalSessions)",
+                subtitle: stats.averageTokensPerActiveDay > 0
+                    ? "\(UsageFormatters.formatTokenCount(stats.averageTokensPerActiveDay)) / day"
+                    : "0 / active day"
+            )
+
+            statTile(
+                label: "Active days",
+                value: "\(stats.activeDays) / \(stats.totalWindowDays)",
+                subtitle: activeDaysPercentCaption(stats: stats)
+            )
+
+            statTile(
+                label: "Streak",
+                value: "\(stats.currentStreakDays)d",
+                subtitle: "Best \(stats.longestStreakDays)d"
+            )
+
+            statTile(
+                label: "Peak day",
+                value: stats.peakDay.map { Self.shortDateFormatter.string(from: $0.date) } ?? "–",
+                subtitle: peakDayCaption(stats.peakDay)
+            )
         }
     }
 
-    // MARK: - Summary Metrics Strip & Token Mix
-
-    private func summaryMetricsStrip(stats: AggregatedUsageStats) -> some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 6) {
-                summaryTile(
-                    label: "Total Tokens",
-                    value: stats.totalTokens > 0
-                        ? UsageFormatters.formatTokenCount(stats.totalTokens)
-                        : "–"
-                )
-
-                summaryTile(
-                    label: "Sessions",
-                    value: "\(stats.totalSessions)"
-                )
-
-                mostUsedToolTile(stats: stats)
-            }
-
-            let mixTotal = stats.inputTokens + stats.outputTokens + stats.cachedTokens
-            if mixTotal > 0 {
-                tokenMixStrip(
-                    input: stats.inputTokens,
-                    output: stats.outputTokens,
-                    cached: stats.cachedTokens,
-                    total: mixTotal
-                )
-            }
-        }
-    }
-
-    private func summaryTile(label: String, value: String) -> some View {
-        statsCard(padding: 9) {
-            VStack(alignment: .leading, spacing: 3) {
+    private func statTile(label: String, value: String, subtitle: String) -> some View {
+        statsCard(padding: 8.5) {
+            VStack(alignment: .leading, spacing: 2.5) {
                 Text(label)
-                    .font(.system(size: 10, weight: .medium))
+                    .font(.system(size: 9.5, weight: .medium))
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
+
                 Text(value)
-                    .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                    .font(.system(size: 13, weight: .semibold).monospacedDigit())
                     .foregroundStyle(.primary)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                    .minimumScaleFactor(0.78)
                     .contentTransition(.numericText())
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
 
-    private func mostUsedToolTile(stats: AggregatedUsageStats) -> some View {
-        statsCard(padding: 9) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Top Tool")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.tertiary)
+                Text(subtitle)
+                    .font(.system(size: 9.5).monospacedDigit())
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
-
-                if let top = stats.providerShares.first(where: { $0.tokens > 0 || $0.sessions > 0 }) {
-                    HStack(spacing: 4) {
-                        ProviderIconBadge(provider: top.provider, size: 15)
-                        Text("\(Int(top.sharePercent.rounded()))%")
-                            .font(.system(size: 13.5, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .contentTransition(.numericText())
-                    }
-                } else {
-                    Text("–")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                }
+                    .minimumScaleFactor(0.82)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    private func tokenMixStrip(input: Int, output: Int, cached: Int, total: Int) -> some View {
-        statsCard(padding: 9) {
-            VStack(alignment: .leading, spacing: 5) {
-                GeometryReader { proxy in
-                    let width = max(1, proxy.size.width)
-                    let inW = width * CGFloat(input) / CGFloat(total)
-                    let outW = width * CGFloat(output) / CGFloat(total)
-                    let cacheW = max(0, width - inW - outW)
+    private func shortModelName(_ name: String?) -> String? {
+        guard let raw = name?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        return raw
+            .replacingOccurrences(of: "Claude ", with: "")
+            .replacingOccurrences(of: "Gemini ", with: "Gemini ")
+    }
 
-                    HStack(spacing: 1.5) {
-                        if inW > 0 {
-                            Capsule(style: .continuous)
-                                .fill(DesignTokens.neutralMeterFill(colorScheme: colorScheme))
-                                .frame(width: max(3, inW))
-                        }
-                        if outW > 0 {
-                            Capsule(style: .continuous)
-                                .fill(DesignTokens.neutralMeterFill(colorScheme: colorScheme).opacity(0.55))
-                                .frame(width: max(3, outW))
-                        }
-                        if cacheW > 0 {
-                            Capsule(style: .continuous)
-                                .fill(DesignTokens.activeGreen(colorScheme: colorScheme).opacity(0.80))
-                                .frame(width: max(3, cacheW))
+    private func tokenMixCaption(stats: AggregatedUsageStats) -> String {
+        if stats.inputTokens + stats.outputTokens + stats.cachedTokens == 0 {
+            return "All tools"
+        }
+        return "In \(UsageFormatters.formatTokenCount(stats.inputTokens)) · Out \(UsageFormatters.formatTokenCount(stats.outputTokens))"
+    }
+
+    private func activeDaysPercentCaption(stats: AggregatedUsageStats) -> String {
+        guard stats.totalWindowDays > 0 else { return "0% of window" }
+        let pct = Int((Double(min(stats.activeDays, stats.totalWindowDays)) / Double(stats.totalWindowDays) * 100.0).rounded())
+        return "\(pct)% of window"
+    }
+
+    private func peakDayCaption(_ peak: ContributionCell?) -> String {
+        guard let peak else { return "No activity" }
+        if peak.totalTokens > 0 {
+            return "\(UsageFormatters.formatTokenCount(peak.totalTokens)) tok"
+        }
+        return "\(peak.totalSessions) sessions"
+    }
+
+    // MARK: - Tool Usage Share Strip (Most Used → Least Used)
+
+    private func toolShareStrip(stats: AggregatedUsageStats) -> some View {
+        let activeShares = stats.providerShares.filter { $0.tokens > 0 || $0.sessions > 0 }
+        let orderedShares = activeShares.isEmpty ? stats.providerShares : activeShares
+
+        return statsCard(padding: 9) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    sectionMicroLabel("TOOL SHARE")
+                    Spacer()
+                    if stats.cachedTokens > 0 {
+                        Text("Cached \(UsageFormatters.formatTokenCount(stats.cachedTokens))")
+                            .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+
+                GeometryReader { proxy in
+                    let totalWidth = max(1, proxy.size.width)
+                    let totalShare = max(1.0, orderedShares.map(\.sharePercent).reduce(0, +))
+                    let segmentCount = orderedShares.filter { $0.sharePercent > 0 }.count
+                    let gapTotal = CGFloat(max(0, segmentCount - 1)) * 2.0
+                    let usableWidth = max(1, totalWidth - gapTotal)
+
+                    HStack(spacing: 2) {
+                        ForEach(Array(orderedShares.enumerated()), id: \.element.id) { index, share in
+                            if share.sharePercent > 0 {
+                                let w = usableWidth * CGFloat(share.sharePercent / totalShare)
+                                Capsule(style: .continuous)
+                                    .fill(shareSegmentColor(rank: index))
+                                    .frame(width: max(4, w))
+                            }
                         }
                     }
                 }
-                .frame(height: 4)
+                .frame(height: 5)
 
-                HStack(spacing: 8) {
-                    tokenMixLabel(title: "In", value: UsageFormatters.formatTokenCount(input), opacity: 1.0, isCache: false)
-                    tokenMixLabel(title: "Out", value: UsageFormatters.formatTokenCount(output), opacity: 0.55, isCache: false)
-                    Spacer()
-                    tokenMixLabel(title: "Cached", value: UsageFormatters.formatTokenCount(cached), opacity: 0.85, isCache: true)
+                HStack(spacing: 10) {
+                    ForEach(Array(orderedShares.enumerated()), id: \.element.id) { index, share in
+                        HStack(spacing: 4) {
+                            ProviderIconBadge(provider: share.provider, size: 14)
+                            Text(share.provider.displayName)
+                                .font(.system(size: 10.5, weight: index == 0 ? .semibold : .medium))
+                                .foregroundStyle(index == 0 ? .primary : .secondary)
+                                .lineLimit(1)
+                            Text("\(Int(share.sharePercent.rounded()))%")
+                                .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        .opacity(share.tokens > 0 || share.sessions > 0 ? 1.0 : 0.45)
+
+                        if index < orderedShares.count - 1 {
+                            Spacer(minLength: 2)
+                        }
+                    }
                 }
             }
         }
     }
 
-    private func tokenMixLabel(title: String, value: String, opacity: Double, isCache: Bool) -> some View {
-        HStack(spacing: 4) {
-            Circle()
-                .fill(
-                    isCache
-                        ? DesignTokens.activeGreen(colorScheme: colorScheme).opacity(opacity)
-                        : DesignTokens.neutralMeterFill(colorScheme: colorScheme).opacity(opacity)
-                )
-                .frame(width: 5, height: 5)
-            Text("\(title) \(value)")
-                .font(.system(size: 10, weight: .medium).monospacedDigit())
-                .foregroundStyle(.secondary)
+    private func shareSegmentColor(rank: Int) -> Color {
+        let base = DesignTokens.neutralMeterFill(colorScheme: colorScheme)
+        switch rank {
+        case 0: return base
+        case 1: return base.opacity(0.55)
+        default: return base.opacity(0.28)
         }
     }
 
-    // MARK: - Most Used Models Card
+    // MARK: - Side-by-Side 2-Column Bottom Section (Models | Projects)
+
+    private func bottomTwoColumnSection(stats: AggregatedUsageStats) -> some View {
+        HStack(alignment: .top, spacing: DesignTokens.cardSpacing) {
+            mostUsedModelsCard(stats: stats)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            mostEditedProjectsCard(stats: stats)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
 
     private func mostUsedModelsCard(stats: AggregatedUsageStats) -> some View {
         let topModels = Array(stats.mostUsedModels.prefix(4))
-        let totalModelTokens = topModels.compactMap(\.totalTokens).reduce(0, +)
         let maxModelTokens = topModels.compactMap(\.totalTokens).max() ?? 0
 
-        return statsCard {
-            VStack(alignment: .leading, spacing: 7) {
+        return statsCard(padding: 9.5) {
+            VStack(alignment: .leading, spacing: 6) {
                 sectionMicroLabel("MOST USED MODELS")
 
-                VStack(alignment: .leading, spacing: 7) {
-                    ForEach(topModels) { model in
-                        let tokens = model.totalTokens ?? 0
-                        let barFraction: CGFloat = {
-                            if maxModelTokens > 0 && tokens > 0 {
-                                return CGFloat(tokens) / CGFloat(maxModelTokens)
-                            }
-                            if let pct = model.usedPercent {
-                                return CGFloat(pct / 100.0)
-                            }
-                            return 0
-                        }()
-                        let shareText: String = {
-                            if totalModelTokens > 0 && tokens > 0 {
-                                let share = Int((Double(tokens) / Double(totalModelTokens) * 100.0).rounded())
-                                return "\(UsageFormatters.formatTokenCount(tokens)) · \(share)%"
-                            }
-                            if let reqs = model.requestCount, reqs > 0 {
-                                return "\(reqs) req"
-                            }
-                            if let pct = model.usedPercent {
-                                return "\(Int(pct.rounded()))%"
-                            }
-                            return "–"
-                        }()
+                if topModels.isEmpty {
+                    Text("No model history")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
+                        .padding(.vertical, 8)
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(topModels) { model in
+                            let tokens = model.totalTokens ?? 0
+                            let barFraction: CGFloat = {
+                                if maxModelTokens > 0 && tokens > 0 {
+                                    return CGFloat(tokens) / CGFloat(maxModelTokens)
+                                }
+                                if let pct = model.usedPercent {
+                                    return CGFloat(pct / 100.0)
+                                }
+                                return 0
+                            }()
+                            let rightLabel: String = {
+                                if tokens > 0 {
+                                    return UsageFormatters.formatTokenCount(tokens)
+                                }
+                                if let reqs = model.requestCount, reqs > 0 {
+                                    return "\(reqs)r"
+                                }
+                                if let pct = model.usedPercent {
+                                    return "\(Int(pct.rounded()))%"
+                                }
+                                return "–"
+                            }()
 
-                        VStack(alignment: .leading, spacing: 3.5) {
-                            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                Text(model.name)
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                Spacer(minLength: 6)
-                                Text(shareText)
-                                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                                    Text(shortModelName(model.name) ?? model.name)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                    Spacer(minLength: 4)
+                                    Text(rightLabel)
+                                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
 
-                            GeometryReader { proxy in
-                                let width = max(0, proxy.size.width)
-                                ZStack(alignment: .leading) {
-                                    Capsule(style: .continuous)
-                                        .fill(DesignTokens.meterTrackFill(colorScheme: colorScheme, contrast: contrast))
-                                    if barFraction > 0.005 {
+                                GeometryReader { proxy in
+                                    let width = max(0, proxy.size.width)
+                                    ZStack(alignment: .leading) {
                                         Capsule(style: .continuous)
-                                            .fill(DesignTokens.neutralMeterFill(colorScheme: colorScheme))
-                                            .frame(width: min(width, max(4, width * barFraction)))
+                                            .fill(DesignTokens.meterTrackFill(colorScheme: colorScheme, contrast: contrast))
+                                        if barFraction > 0.005 {
+                                            Capsule(style: .continuous)
+                                                .fill(DesignTokens.neutralMeterFill(colorScheme: colorScheme))
+                                                .frame(width: min(width, max(4, width * barFraction)))
+                                        }
                                     }
                                 }
+                                .frame(height: 3)
                             }
-                            .frame(height: 3.5)
                         }
                     }
                 }
             }
         }
     }
-
-    // MARK: - Most Edited Projects Card
 
     private func mostEditedProjectsCard(stats: AggregatedUsageStats) -> some View {
         let topProjects = Array(stats.mostEditedProjects.prefix(4))
 
-        return statsCard {
-            VStack(alignment: .leading, spacing: 7) {
+        return statsCard(padding: 9.5) {
+            VStack(alignment: .leading, spacing: 6) {
                 sectionMicroLabel("MOST EDITED PROJECTS")
 
-                VStack(spacing: 6) {
-                    ForEach(topProjects) { project in
-                        HStack(spacing: 7) {
-                            Image(systemName: "folder")
-                                .font(.system(size: 11, weight: .medium))
+                if topProjects.isEmpty {
+                    Text("No project history")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
+                        .padding(.vertical, 8)
+                } else {
+                    VStack(spacing: 8.5) {
+                        ForEach(topProjects) { project in
+                            HStack(spacing: 5) {
+                                ProviderIconBadge(provider: project.provider, size: 13)
+
+                                Text(project.name)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+
+                                Spacer(minLength: 2)
+
+                                Text(
+                                    project.tokens > 0
+                                        ? UsageFormatters.formatTokenCount(project.tokens)
+                                        : "\(project.sessions)s"
+                                )
+                                .font(.system(size: 10, weight: .semibold).monospacedDigit())
                                 .foregroundStyle(.secondary)
-                                .frame(width: 14)
-
-                            Text(project.name)
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(.primary)
                                 .lineLimit(1)
-                                .truncationMode(.middle)
-
-                            Spacer(minLength: 4)
-
-                            ProviderIconBadge(provider: project.provider, size: 14)
-
-                            Text("\(project.sessions)s")
-                                .font(.system(size: 10.5).monospacedDigit())
-                                .foregroundStyle(.tertiary)
-                                .frame(minWidth: 24, alignment: .trailing)
-
-                            if project.tokens > 0 {
-                                Text(UsageFormatters.formatTokenCount(project.tokens))
-                                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                    .frame(minWidth: 38, alignment: .trailing)
                             }
+                            .help(projectTooltip(project))
                         }
-                        .help(project.path.isEmpty ? project.name : project.path)
                     }
                 }
             }
         }
     }
 
+    private func projectTooltip(_ project: ProjectActivityStat) -> String {
+        let pathPart = project.path.isEmpty ? project.name : project.path
+        var details = ["\(project.sessions) sessions"]
+        if project.tokens > 0 {
+            details.append("\(UsageFormatters.formatTokenCount(project.tokens)) tokens")
+        }
+        return "\(pathPart) (\(details.joined(separator: " · ")))"
+    }
+
     // MARK: - Empty State
 
-    private func emptyStatsCard(stats: AggregatedUsageStats) -> some View {
+    private var emptyStatsCard: some View {
         statsCard(padding: 20) {
             VStack(spacing: 8) {
                 Image(systemName: "chart.bar.xaxis")
@@ -556,7 +682,7 @@ struct StatsView: View {
     ) -> some View {
         content()
             .padding(padding)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background {
                 RoundedRectangle(cornerRadius: DesignTokens.cardCornerRadius, style: .continuous)
                     .fill(DesignTokens.cardFill(
@@ -583,6 +709,18 @@ struct StatsView: View {
     private static let shortWeekdayFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "E"
+        return formatter
+    }()
+
+    private static let shortMonthFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MMM"
+        return formatter
+    }()
+
+    private static let shortDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MMM d"
         return formatter
     }()
 }

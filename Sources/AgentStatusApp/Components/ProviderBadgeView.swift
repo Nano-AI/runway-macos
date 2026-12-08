@@ -220,6 +220,16 @@ struct ActiveAgentsStripView: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
+    private var sortedProviders: [ProviderID] {
+        let canonical = ProviderID.allCases
+        return canonical.sorted { lhs, rhs in
+            let lc = snapshot.count(for: lhs)
+            let rc = snapshot.count(for: rhs)
+            if lc != rc { return lc > rc }
+            return (canonical.firstIndex(of: lhs) ?? 0) < (canonical.firstIndex(of: rhs) ?? 0)
+        }
+    }
+
     var body: some View {
         let isRunning = snapshot.totalRunning > 0
         let green = DesignTokens.activeGreen(colorScheme: colorScheme)
@@ -251,10 +261,10 @@ struct ActiveAgentsStripView: View {
 
             Spacer(minLength: 4)
 
-            HStack(spacing: 6) {
-                ForEach(ProviderID.allCases) { provider in
+            HStack(spacing: 8) {
+                ForEach(sortedProviders) { provider in
                     let count = snapshot.count(for: provider)
-                    HStack(spacing: 3) {
+                    HStack(spacing: 3.5) {
                         ProviderIconBadge(provider: provider, size: 15)
                         Text("\(count)")
                             .font(.system(size: 11, weight: count > 0 ? .semibold : .regular).monospacedDigit())

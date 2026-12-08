@@ -10,15 +10,14 @@ extension EnvironmentValues {
 
 enum DesignTokens {
     // MARK: - Geometry & Spacing (4pt / 8pt Grid)
-    static let popoverWidth: CGFloat = 372
-    static let maxPopoverScrollHeight: CGFloat = 580
+    static let popoverWidth: CGFloat = 424
     static let outerPadding: CGFloat = 12
-    static let cardPadding: CGFloat = 11
-    static let cardSpacing: CGFloat = 8
+    static let cardPadding: CGFloat = 10
+    static let cardSpacing: CGFloat = 7
     static let cardCornerRadius: CGFloat = 10
     static let innerCornerRadius: CGFloat = 6
     static let iconButtonSize: CGFloat = 24
-    static let providerBadgeSize: CGFloat = 24
+    static let providerBadgeSize: CGFloat = 23
 
     // MARK: - Fluid Motion (Critically Damped Springs)
     static let layoutSpring: Animation = .spring(duration: 0.25, bounce: 0.0)

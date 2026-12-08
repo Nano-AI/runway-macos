@@ -23,7 +23,7 @@ struct ProviderCardView: View {
     @State private var copyResetTask: Task<Void, Never>?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 7) {
             headerButton
 
             if snapshot.status.isLoading && !snapshot.hasUsableContent {
@@ -363,12 +363,12 @@ struct ProviderCardView: View {
     // MARK: - Expanded Disclosure Section
 
     private var expandedDetailsSection: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 7) {
             Rectangle()
                 .fill(DesignTokens.hairlineColor(colorScheme: colorScheme, contrast: contrast))
                 .frame(height: 0.5)
 
-            if !snapshot.modelBreakdowns.isEmpty {
+            if !sortedModelBreakdowns.isEmpty {
                 modelBreakdownsSection
             }
 
@@ -377,7 +377,7 @@ struct ProviderCardView: View {
             }
 
             if let stats = snapshot.localStats, snapshot.hasQuotaData {
-                VStack(alignment: .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: 4) {
                     sectionMicroLabel("LOCAL ACTIVITY")
                     localMetricsGrid(stats: stats)
                 }
@@ -399,15 +399,27 @@ struct ProviderCardView: View {
 
             footerActionRow
         }
-        .padding(.top, 2)
+        .padding(.top, 1)
+    }
+
+    private var sortedModelBreakdowns: [ModelBreakdown] {
+        snapshot.modelBreakdowns.sorted { lhs, rhs in
+            let lp = lhs.usedPercent ?? -1
+            let rp = rhs.usedPercent ?? -1
+            if lp != rp { return lp > rp }
+            let lt = lhs.totalTokens ?? -1
+            let rt = rhs.totalTokens ?? -1
+            if lt != rt { return lt > rt }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
     }
 
     private var modelBreakdownsSection: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 4) {
             sectionMicroLabel("MODEL TIERS")
 
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(snapshot.modelBreakdowns) { model in
+            VStack(alignment: .leading, spacing: 5) {
+                ForEach(sortedModelBreakdowns) { model in
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
                             Text(model.name)

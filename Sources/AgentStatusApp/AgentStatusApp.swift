@@ -130,7 +130,7 @@ enum PreviewSnapshotRenderer {
             activeAgents: PreviewDataFactory.activeAgents(now: referenceDate),
             lastUpdatedAt: referenceDate
         )
-        store.statsTimeRange = .thirtyDays
+        store.statsTimeRange = .allTime
         store.statsProviderFilter = .all
 
         var failures = 0

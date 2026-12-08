@@ -24,7 +24,6 @@ struct PopoverRootView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.isSnapshotRendering) private var isSnapshotRendering
     @Environment(\.openURL) private var openURL
 
     @State private var selectedTab: PopoverTab
@@ -60,6 +59,7 @@ struct PopoverRootView: View {
             }
         }
         .frame(width: DesignTokens.popoverWidth)
+        .fixedSize(horizontal: false, vertical: true)
         .popoverChromeBackground()
         .onKeyPress(.escape) {
             if showSettings {
@@ -232,11 +232,10 @@ struct PopoverRootView: View {
         return "Updated \(relative)"
     }
 
-    // MARK: - Usage Tab
+    // MARK: - Usage Tab (Zero Internal Scrolling — Auto-Sizes Cleanly)
 
-    @ViewBuilder
     private func usageTabContent(now: Date) -> some View {
-        let bodyStack = VStack(spacing: DesignTokens.cardSpacing) {
+        VStack(spacing: DesignTokens.cardSpacing) {
             ActiveAgentsStripView(snapshot: store.activeAgents)
 
             if store.orderedSnapshots.isEmpty {
@@ -271,29 +270,16 @@ struct PopoverRootView: View {
             }
         }
         .padding(DesignTokens.outerPadding)
-
-        if expandedProviders.count >= 2 && !isSnapshotRendering {
-            ScrollView(.vertical) {
-                bodyStack
-            }
-            .frame(maxHeight: DesignTokens.maxPopoverScrollHeight)
-        } else {
-            bodyStack
-        }
+        .animation(
+            DesignTokens.animation(DesignTokens.layoutSpring, reduceMotion: reduceMotion),
+            value: store.orderedSnapshots.map(\.provider)
+        )
     }
 
-    // MARK: - Stats Tab
+    // MARK: - Stats Tab (Zero Internal Scrolling — Auto-Sizes Cleanly)
 
-    @ViewBuilder
     private func statsTabContent(now: Date) -> some View {
-        if isSnapshotRendering {
-            StatsView(store: store, now: now)
-        } else {
-            ScrollView(.vertical) {
-                StatsView(store: store, now: now)
-            }
-            .frame(maxHeight: DesignTokens.maxPopoverScrollHeight)
-        }
+        StatsView(store: store, now: now)
     }
 
     private var allProvidersHiddenView: some View {
