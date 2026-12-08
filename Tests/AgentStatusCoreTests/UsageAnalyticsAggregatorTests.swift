@@ -205,8 +205,232 @@ struct UsageAnalyticsAggregatorTests {
             now: now,
             calendar: calendar
         )
-        #expect(allTime.contributionGrid.count == 84)
+        #expect(allTime.contributionGrid.count == 365)
+        #expect(allTime.totalWindowDays == 365)
         #expect(allTime.totalTokens == 1_400_000)
+
+        let oneEighty = UsageAnalyticsAggregator.aggregate(
+            snapshots: [agy, claude],
+            timeRange: .oneEightyDays,
+            providerFilter: .all,
+            now: now,
+            calendar: calendar
+        )
+        #expect(oneEighty.contributionGrid.count == 180)
+        #expect(oneEighty.totalWindowDays == 180)
+    }
+
+    @Test("Aggregates cache read/write, lifetime totals, longest session, peak hour, and playful fun facts")
+    func aggregatesExtendedShareCardMetrics() {
+        let calendar = Self.utcCalendar
+        let now = Self.makeUTCDate(year: 2026, month: 12, day: 8)
+        let day0 = calendar.startOfDay(for: now)
+
+        let expectedLongest: TimeInterval = 7 * 86_400 + 12 * 3_600 + 47 * 60 // ~230x Abbey Road
+
+        let claude = ProviderUsageSnapshot(
+            provider: .claude,
+            status: .healthy,
+            source: .liveAPI,
+            localStats: LocalUsageStats(
+                sessionsToday: 4,
+                sessionsLast7Days: 20,
+                totalTokensToday: 1_000_000,
+                totalTokensLast7Days: 8_000_000,
+                inputTokensLast7Days: 2_000_000,
+                outputTokensLast7Days: 500_000,
+                cachedTokensLast7Days: 4_500_000,
+                dailyActivity: [
+                    DailyActivityPoint(id: DailyActivityPoint.dateKey(for: day0, calendar: calendar), date: day0, provider: .claude, sessions: 4, tokens: 1_000_000)
+                ],
+                cacheWriteTokensLast7Days: 1_000_000,
+                totalInputTokensAllTime: 2_000_000_000,
+                totalOutputTokensAllTime: 500_000_000,
+                totalCacheReadTokensAllTime: 70_000_000_000,
+                totalCacheWriteTokensAllTime: 6_000_000_000,
+                totalSessionsAllTime: 1_420,
+                longestSessionSeconds: expectedLongest,
+                hourlyActivity: [10: 15, 14: 40, 22: 20]
+            ),
+            fetchedAt: now
+        )
+
+        let codex = ProviderUsageSnapshot(
+            provider: .codex,
+            status: .healthy,
+            source: .liveAPI,
+            localStats: LocalUsageStats(
+                longestSessionSeconds: 4 * 3_600,
+                hourlyActivity: [14: 25, 22: 10]
+            ),
+            fetchedAt: now
+        )
+
+        let stats180 = UsageAnalyticsAggregator.aggregate(
+            snapshots: [claude, codex],
+            timeRange: .oneEightyDays,
+            providerFilter: .all,
+            now: now,
+            calendar: calendar
+        )
+
+        #expect(stats180.totalTokens == 78_500_000_000)
+        #expect(stats180.cacheReadTokens == 70_000_000_000)
+        #expect(stats180.cacheWriteTokens == 6_000_000_000)
+        #expect(stats180.cachedTokens == 76_000_000_000)
+        #expect(stats180.totalSessions == 1_420)
+        #expect(stats180.longestSessionSeconds == expectedLongest)
+        #expect(stats180.peakHour == 14)
+        #expect(stats180.funFact.contains("~231x longer than listening to Abbey Road"))
+
+        // Medium session (4h) -> Inception fun fact
+        let codexOnly = UsageAnalyticsAggregator.aggregate(
+            snapshots: [codex],
+            timeRange: .thirtyDays,
+            providerFilter: .codex,
+            now: now,
+            calendar: calendar
+        )
+        #expect(codexOnly.funFact.contains("watching Inception"))
+
+        // Token-only (no longestSessionSeconds) -> War and Peace fun fact
+        let tokenOnly = ProviderUsageSnapshot(
+            provider: .antigravity,
+            status: .healthy,
+            source: .liveCLI,
+            localStats: LocalUsageStats(
+                dailyActivity: [
+                    DailyActivityPoint(id: DailyActivityPoint.dateKey(for: day0, calendar: calendar), date: day0, provider: .antigravity, sessions: 3, tokens: 3_000_000)
+                ]
+            ),
+            fetchedAt: now
+        )
+        let warAndPeace = UsageAnalyticsAggregator.aggregate(
+            snapshots: [tokenOnly],
+            timeRange: .sevenDays,
+            providerFilter: .all,
+            now: now,
+            calendar: calendar
+        )
+        #expect(warAndPeace.funFact.contains("War and Peace"))
+
+        // Empty fallback fun fact
+        let empty = UsageAnalyticsAggregator.aggregate(
+            snapshots: [],
+            timeRange: .sevenDays,
+            providerFilter: .all,
+            now: now,
+            calendar: calendar
+        )
+        #expect(empty.funFact == "Every token counts — keep your coding streak alive")
+        #expect(empty.estimatedAPICostUSD == 0.0)
+    }
+
+    @Test("Estimates API dollar cost accurately across model tiers and lifetime cache scaling")
+    func estimatesAPICostUSD() {
+        let calendar = Self.utcCalendar
+        let now = Self.makeUTCDate(year: 2026, month: 12, day: 8)
+        let day0 = calendar.startOfDay(for: now)
+
+        // Exact check: 1M in ($3) + 1M out ($15) + 10M cache read ($3) + 2M cache write ($7.50) = $28.50 on Sonnet
+        let sonnetSnap = ProviderUsageSnapshot(
+            provider: .claude,
+            status: .healthy,
+            source: .liveAPI,
+            localStats: LocalUsageStats(
+                inputTokensLast7Days: 1_000_000,
+                outputTokensLast7Days: 1_000_000,
+                cachedTokensLast7Days: 10_000_000,
+                perModel: [
+                    ModelBreakdown(
+                        id: "sonnet",
+                        name: "Claude Sonnet 4.5",
+                        inputTokens: 1_000_000,
+                        outputTokens: 1_000_000,
+                        cachedTokens: 10_000_000
+                    )
+                ],
+                dailyActivity: [
+                    DailyActivityPoint(id: DailyActivityPoint.dateKey(for: day0, calendar: calendar), date: day0, provider: .claude, sessions: 2, tokens: 14_000_000)
+                ],
+                cacheWriteTokensLast7Days: 2_000_000
+            ),
+            fetchedAt: now
+        )
+        let sonnetStats = UsageAnalyticsAggregator.aggregate(
+            snapshots: [sonnetSnap],
+            timeRange: .sevenDays,
+            providerFilter: .claude,
+            now: now,
+            calendar: calendar
+        )
+        #expect(abs(sonnetStats.estimatedAPICostUSD - 28.50) < 0.01)
+
+        // Opus 4.5 rate check: 2M in ($10) + 1M out ($25) + 10M cache read ($5) = $40.00
+        let opus45Snap = ProviderUsageSnapshot(
+            provider: .claude,
+            status: .healthy,
+            source: .liveAPI,
+            localStats: LocalUsageStats(
+                inputTokensLast7Days: 2_000_000,
+                outputTokensLast7Days: 1_000_000,
+                cachedTokensLast7Days: 10_000_000,
+                perModel: [
+                    ModelBreakdown(
+                        id: "opus45",
+                        name: "Claude Opus 4.5",
+                        inputTokens: 2_000_000,
+                        outputTokens: 1_000_000,
+                        cachedTokens: 10_000_000
+                    )
+                ],
+                dailyActivity: [
+                    DailyActivityPoint(id: DailyActivityPoint.dateKey(for: day0, calendar: calendar), date: day0, provider: .claude, sessions: 1, tokens: 13_000_000)
+                ]
+            ),
+            fetchedAt: now
+        )
+        let opus45Stats = UsageAnalyticsAggregator.aggregate(
+            snapshots: [opus45Snap],
+            timeRange: .sevenDays,
+            providerFilter: .claude,
+            now: now,
+            calendar: calendar
+        )
+        #expect(abs(opus45Stats.estimatedAPICostUSD - 40.0) < 0.01)
+
+        // Codex rate check: 5M in ($10) + 1M out ($8) + 4M cache read ($2) = $20.00
+        let codexSnap = ProviderUsageSnapshot(
+            provider: .codex,
+            status: .healthy,
+            source: .liveAPI,
+            localStats: LocalUsageStats(
+                inputTokensLast7Days: 5_000_000,
+                outputTokensLast7Days: 1_000_000,
+                cachedTokensLast7Days: 4_000_000,
+                perModel: [
+                    ModelBreakdown(
+                        id: "gpt5",
+                        name: "GPT-5 Codex",
+                        inputTokens: 5_000_000,
+                        outputTokens: 1_000_000,
+                        cachedTokens: 4_000_000
+                    )
+                ],
+                dailyActivity: [
+                    DailyActivityPoint(id: DailyActivityPoint.dateKey(for: day0, calendar: calendar), date: day0, provider: .codex, sessions: 1, tokens: 10_000_000)
+                ]
+            ),
+            fetchedAt: now
+        )
+        let codexStats = UsageAnalyticsAggregator.aggregate(
+            snapshots: [codexSnap],
+            timeRange: .sevenDays,
+            providerFilter: .codex,
+            now: now,
+            calendar: calendar
+        )
+        #expect(abs(codexStats.estimatedAPICostUSD - 20.0) < 0.01)
     }
 
     @Test("Current streak continues from yesterday when today has no activity yet")

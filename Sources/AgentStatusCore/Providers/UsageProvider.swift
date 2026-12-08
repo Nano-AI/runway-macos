@@ -528,23 +528,44 @@ public enum PreviewDataFactory {
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: now)
 
-        func makeDailySeries(
+        func makeDenseSeries(
             provider: ProviderID,
-            pattern: [(daysAgo: Int, sessions: Int, tokens: Int)]
+            daysBack: Int,
+            baseTokens: Int,
+            seedOffset: Int
         ) -> [DailyActivityPoint] {
-            pattern.compactMap { entry in
-                guard let day = calendar.date(byAdding: .day, value: -entry.daysAgo, to: today) else {
-                    return nil
+            var points: [DailyActivityPoint] = []
+            for daysAgo in 0..<daysBack {
+                guard let day = calendar.date(byAdding: .day, value: -daysAgo, to: today) else {
+                    continue
                 }
-                return DailyActivityPoint(
+                // Deterministic realistic coding cadence: strong recent streak + clustered bursts across 180d
+                let phase = (daysAgo * 7 + seedOffset * 13) % 19
+                let isRecentStreak = daysAgo <= 18
+                let isActive: Bool
+                if isRecentStreak {
+                    isActive = true
+                } else if daysAgo < 95 {
+                    isActive = phase % 3 != 0
+                } else {
+                    isActive = phase % 4 == 1 || phase % 5 == 2
+                }
+                guard isActive else { continue }
+
+                let multiplier = Double((daysAgo * 5 + seedOffset * 3) % 11 + 3) / 6.0
+                let boost = daysAgo == 2 ? 2.4 : (daysAgo < 35 ? 1.35 : 0.75)
+                let tokens = Int(Double(baseTokens) * multiplier * boost)
+                let sessions = max(1, Int((multiplier * 4.0 * boost).rounded()))
+                points.append(DailyActivityPoint(
                     id: DailyActivityPoint.dateKey(for: day, calendar: calendar),
                     date: day,
                     provider: provider,
-                    sessions: entry.sessions,
-                    tokens: entry.tokens,
-                    requests: entry.sessions * 12
-                )
+                    sessions: sessions,
+                    tokens: tokens,
+                    requests: sessions * 14
+                ))
             }
+            return points
         }
 
         switch provider {
@@ -563,12 +584,7 @@ public enum PreviewDataFactory {
                 windowDurationSeconds: 604_800,
                 resetsAt: now.addingTimeInterval(4 * 86_400 + 5 * 3_600)
             )
-            let daily = makeDailySeries(provider: .antigravity, pattern: [
-                (0, 5, 412_000), (1, 4, 340_000), (2, 6, 520_000), (3, 3, 210_000),
-                (5, 4, 380_000), (6, 7, 640_000), (8, 3, 260_000), (10, 5, 490_000),
-                (12, 4, 310_000), (15, 6, 580_000), (18, 3, 220_000), (21, 5, 440_000),
-                (24, 4, 360_000), (27, 2, 180_000)
-            ])
+            let daily = makeDenseSeries(provider: .antigravity, daysBack: 190, baseTokens: 320_000, seedOffset: 1)
             return ProviderUsageSnapshot(
                 provider: .antigravity,
                 status: ProviderStatus.classify(usedPercent: primary.usedPercent),
@@ -628,7 +644,15 @@ public enum PreviewDataFactory {
                             tokens: 940_000,
                             lastActiveAt: now.addingTimeInterval(-6 * 3_600)
                         )
-                    ]
+                    ],
+                    cacheWriteTokensLast7Days: 140_000,
+                    totalInputTokensAllTime: 18_400_000,
+                    totalOutputTokensAllTime: 3_600_000,
+                    totalCacheReadTokensAllTime: 96_000_000,
+                    totalCacheWriteTokensAllTime: 14_500_000,
+                    totalSessionsAllTime: 192,
+                    longestSessionSeconds: 3 * 3_600 + 15 * 60,
+                    hourlyActivity: [10: 14, 11: 18, 14: 26, 15: 22, 16: 19]
                 ),
                 fetchedAt: now
             )
@@ -648,12 +672,7 @@ public enum PreviewDataFactory {
                 windowDurationSeconds: 604_800,
                 resetsAt: now.addingTimeInterval(2 * 86_400 + 11 * 3_600)
             )
-            let daily = makeDailySeries(provider: .codex, pattern: [
-                (0, 7, 965_000), (1, 6, 820_000), (2, 5, 690_000), (4, 8, 1_140_000),
-                (5, 6, 780_000), (7, 4, 510_000), (9, 7, 920_000), (11, 5, 640_000),
-                (14, 6, 810_000), (17, 4, 490_000), (20, 7, 950_000), (23, 5, 620_000),
-                (26, 3, 390_000)
-            ])
+            let daily = makeDenseSeries(provider: .codex, daysBack: 190, baseTokens: 680_000, seedOffset: 2)
             return ProviderUsageSnapshot(
                 provider: .codex,
                 status: ProviderStatus.classify(usedPercent: primary.usedPercent),
@@ -718,7 +737,15 @@ public enum PreviewDataFactory {
                             tokens: 2_140_000,
                             lastActiveAt: now.addingTimeInterval(-3 * 3_600)
                         )
-                    ]
+                    ],
+                    cacheWriteTokensLast7Days: 360_000,
+                    totalInputTokensAllTime: 44_000_000,
+                    totalOutputTokensAllTime: 9_800_000,
+                    totalCacheReadTokensAllTime: 410_000_000,
+                    totalCacheWriteTokensAllTime: 38_000_000,
+                    totalSessionsAllTime: 348,
+                    longestSessionSeconds: 6 * 3_600 + 40 * 60,
+                    hourlyActivity: [11: 22, 13: 31, 14: 44, 15: 38, 17: 25]
                 ),
                 fetchedAt: now
             )
@@ -738,12 +765,7 @@ public enum PreviewDataFactory {
                 windowDurationSeconds: 604_800,
                 resetsAt: now.addingTimeInterval(3 * 86_400 + 6 * 3_600)
             )
-            let daily = makeDailySeries(provider: .claude, pattern: [
-                (0, 9, 1_480_000), (1, 8, 1_310_000), (2, 7, 1_120_000), (3, 9, 1_560_000),
-                (4, 6, 980_000), (6, 8, 1_420_000), (7, 5, 860_000), (8, 7, 1_190_000),
-                (10, 9, 1_640_000), (13, 6, 990_000), (16, 8, 1_340_000), (19, 7, 1_180_000),
-                (22, 5, 840_000), (25, 6, 1_020_000), (28, 4, 680_000)
-            ])
+            let daily = makeDenseSeries(provider: .claude, daysBack: 190, baseTokens: 1_240_000, seedOffset: 3)
             return ProviderUsageSnapshot(
                 provider: .claude,
                 status: ProviderStatus.classify(usedPercent: primary.usedPercent),
@@ -827,7 +849,15 @@ public enum PreviewDataFactory {
                             tokens: 2_380_000,
                             lastActiveAt: now.addingTimeInterval(-8 * 3_600)
                         )
-                    ]
+                    ],
+                    cacheWriteTokensLast7Days: 820_000,
+                    totalInputTokensAllTime: 86_000_000,
+                    totalOutputTokensAllTime: 24_000_000,
+                    totalCacheReadTokensAllTime: 1_920_000_000,
+                    totalCacheWriteTokensAllTime: 165_000_000,
+                    totalSessionsAllTime: 814,
+                    longestSessionSeconds: 4 * 86_400 + 6 * 3_600 + 22 * 60,
+                    hourlyActivity: [10: 36, 13: 54, 14: 82, 15: 68, 16: 49, 21: 31]
                 ),
                 fetchedAt: now
             )

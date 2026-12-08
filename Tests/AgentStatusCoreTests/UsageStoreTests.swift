@@ -382,9 +382,12 @@ struct UsageStoreTests {
         #expect(store.activeAgents.totalRunning == 4)
 
         let allStats = store.aggregatedStats
-        #expect(allStats.timeRange == .thirtyDays)
-        #expect(allStats.contributionGrid.count == 30)
+        #expect(allStats.timeRange == .oneEightyDays)
+        #expect(allStats.contributionGrid.count == 180)
         #expect(allStats.totalTokens > 0)
+        #expect(allStats.longestSessionSeconds != nil)
+        #expect(allStats.peakHour == 14)
+        #expect(!allStats.funFact.isEmpty)
         #expect(!allStats.mostUsedModels.isEmpty)
         #expect(!allStats.mostEditedProjects.isEmpty)
 

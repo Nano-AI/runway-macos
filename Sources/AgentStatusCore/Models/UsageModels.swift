@@ -125,6 +125,42 @@ public enum ProviderStatus: Codable, Sendable, Equatable, Hashable {
     }
 }
 
+public enum RunwayPace: String, Codable, Sendable, Equatable {
+    /// Projected to last comfortably past the window reset.
+    case underPace
+    /// Within ~10–15% of linear pace through the window.
+    case onPace
+    /// Projected to hit 100% before the window resets.
+    case burningHot
+    /// Already at 100% or limit reached.
+    case exhausted
+}
+
+public struct WeeklyRunwayForecast: Sendable, Equatable {
+    public let elapsedFraction: Double
+    public let remainingDaysUntilReset: Double
+    public let avgBurnPercentPerDay: Double?
+    public let daysOfRunwayLeft: Double?
+    public let projectedUsedAtReset: Double?
+    public let pace: RunwayPace
+
+    public init(
+        elapsedFraction: Double,
+        remainingDaysUntilReset: Double,
+        avgBurnPercentPerDay: Double?,
+        daysOfRunwayLeft: Double?,
+        projectedUsedAtReset: Double?,
+        pace: RunwayPace
+    ) {
+        self.elapsedFraction = max(0.0, min(1.0, elapsedFraction))
+        self.remainingDaysUntilReset = max(0.0, remainingDaysUntilReset)
+        self.avgBurnPercentPerDay = avgBurnPercentPerDay
+        self.daysOfRunwayLeft = daysOfRunwayLeft.map { max(0.0, $0) }
+        self.projectedUsedAtReset = projectedUsedAtReset.map { max(0.0, $0) }
+        self.pace = pace
+    }
+}
+
 public struct UsageWindow: Codable, Sendable, Equatable, Identifiable {
     public let id: String
     public let label: String
@@ -155,6 +191,66 @@ public struct UsageWindow: Codable, Sendable, Equatable, Identifiable {
 
     public var remainingPercent: Double {
         max(0.0, min(100.0, 100.0 - usedPercent))
+    }
+
+    /// Computes a burn-rate & runway forecast for multi-day (≥ 24h) quota windows.
+    public func weeklyRunwayForecast(now: Date = Date()) -> WeeklyRunwayForecast? {
+        guard let duration = windowDurationSeconds, duration >= 86_400, let resetsAt else {
+            return nil
+        }
+
+        let totalSeconds = Double(duration)
+        let totalDays = totalSeconds / 86_400.0
+        let remainingSeconds = max(0.0, resetsAt.timeIntervalSince(now))
+        let elapsedSeconds = min(totalSeconds, max(0.0, totalSeconds - remainingSeconds))
+        let elapsedFraction = totalSeconds > 0 ? max(0.0, min(1.0, elapsedSeconds / totalSeconds)) : 0.0
+        let remainingDays = remainingSeconds / 86_400.0
+
+        if isLimitReached || usedPercent >= 100.0 {
+            let burn: Double? = elapsedSeconds >= 3_600.0
+                ? usedPercent / (elapsedSeconds / 86_400.0)
+                : nil
+            return WeeklyRunwayForecast(
+                elapsedFraction: elapsedFraction,
+                remainingDaysUntilReset: remainingDays,
+                avgBurnPercentPerDay: burn,
+                daysOfRunwayLeft: 0.0,
+                projectedUsedAtReset: burn.map { $0 * totalDays },
+                pace: .exhausted
+            )
+        }
+
+        if elapsedSeconds >= 3_600.0 && usedPercent > 0.1 {
+            let elapsedDays = elapsedSeconds / 86_400.0
+            let avgBurn = usedPercent / elapsedDays
+            let daysLeft = remainingPercent / avgBurn
+            let projected = avgBurn * totalDays
+            let pace: RunwayPace
+            if projected > 105.0 {
+                pace = .burningHot
+            } else if projected >= 85.0 {
+                pace = .onPace
+            } else {
+                pace = .underPace
+            }
+            return WeeklyRunwayForecast(
+                elapsedFraction: elapsedFraction,
+                remainingDaysUntilReset: remainingDays,
+                avgBurnPercentPerDay: avgBurn,
+                daysOfRunwayLeft: daysLeft,
+                projectedUsedAtReset: projected,
+                pace: pace
+            )
+        }
+
+        return WeeklyRunwayForecast(
+            elapsedFraction: elapsedFraction,
+            remainingDaysUntilReset: remainingDays,
+            avgBurnPercentPerDay: nil,
+            daysOfRunwayLeft: nil,
+            projectedUsedAtReset: nil,
+            pace: .underPace
+        )
     }
 }
 
@@ -305,6 +401,14 @@ public struct LocalUsageStats: Codable, Sendable, Equatable {
     public let inputTokensLast7Days: Int
     public let outputTokensLast7Days: Int
     public let cachedTokensLast7Days: Int
+    public let cacheWriteTokensLast7Days: Int
+    public let totalInputTokensAllTime: Int?
+    public let totalOutputTokensAllTime: Int?
+    public let totalCacheReadTokensAllTime: Int?
+    public let totalCacheWriteTokensAllTime: Int?
+    public let totalSessionsAllTime: Int?
+    public let longestSessionSeconds: TimeInterval?
+    public let hourlyActivity: [Int: Int]
     public let lastActivityAt: Date?
     public let perModel: [ModelBreakdown]
     public let dailyActivity: [DailyActivityPoint]
@@ -321,7 +425,15 @@ public struct LocalUsageStats: Codable, Sendable, Equatable {
         lastActivityAt: Date? = nil,
         perModel: [ModelBreakdown] = [],
         dailyActivity: [DailyActivityPoint] = [],
-        topProjects: [ProjectActivityStat] = []
+        topProjects: [ProjectActivityStat] = [],
+        cacheWriteTokensLast7Days: Int = 0,
+        totalInputTokensAllTime: Int? = nil,
+        totalOutputTokensAllTime: Int? = nil,
+        totalCacheReadTokensAllTime: Int? = nil,
+        totalCacheWriteTokensAllTime: Int? = nil,
+        totalSessionsAllTime: Int? = nil,
+        longestSessionSeconds: TimeInterval? = nil,
+        hourlyActivity: [Int: Int] = [:]
     ) {
         self.sessionsToday = max(0, sessionsToday)
         self.sessionsLast7Days = max(0, sessionsLast7Days)
@@ -330,6 +442,18 @@ public struct LocalUsageStats: Codable, Sendable, Equatable {
         self.inputTokensLast7Days = max(0, inputTokensLast7Days)
         self.outputTokensLast7Days = max(0, outputTokensLast7Days)
         self.cachedTokensLast7Days = max(0, cachedTokensLast7Days)
+        self.cacheWriteTokensLast7Days = max(0, cacheWriteTokensLast7Days)
+        self.totalInputTokensAllTime = totalInputTokensAllTime.map { max(0, $0) }
+        self.totalOutputTokensAllTime = totalOutputTokensAllTime.map { max(0, $0) }
+        self.totalCacheReadTokensAllTime = totalCacheReadTokensAllTime.map { max(0, $0) }
+        self.totalCacheWriteTokensAllTime = totalCacheWriteTokensAllTime.map { max(0, $0) }
+        self.totalSessionsAllTime = totalSessionsAllTime.map { max(0, $0) }
+        self.longestSessionSeconds = longestSessionSeconds.flatMap { $0 > 0 ? $0 : nil }
+        var sanitizedHours: [Int: Int] = [:]
+        for (hour, count) in hourlyActivity where (0...23).contains(hour) && count > 0 {
+            sanitizedHours[hour] = count
+        }
+        self.hourlyActivity = sanitizedHours
         self.lastActivityAt = lastActivityAt
         self.perModel = perModel
         self.dailyActivity = dailyActivity
@@ -374,23 +498,39 @@ public struct ActiveAgentSnapshot: Codable, Sendable, Equatable {
 public enum StatsTimeRange: String, CaseIterable, Codable, Sendable, Identifiable {
     case sevenDays
     case thirtyDays
+    case oneEightyDays
     case allTime
 
     public var id: String { rawValue }
 
-    public var displayName: String {
+    public var compactLabel: String {
         switch self {
         case .sevenDays: "7D"
         case .thirtyDays: "30D"
-        case .allTime: "All"
+        case .oneEightyDays: "180D"
+        case .allTime: "1Y"
         }
+    }
+
+    public var displayName: String {
+        compactLabel
     }
 
     public var gridDayCount: Int {
         switch self {
         case .sevenDays: 7
         case .thirtyDays: 30
-        case .allTime: 84
+        case .oneEightyDays: 180
+        case .allTime: 365
+        }
+    }
+
+    public var footerDescription: String {
+        switch self {
+        case .sevenDays: "Stats from the last 7 days"
+        case .thirtyDays: "Stats from the last 30 days"
+        case .oneEightyDays: "Stats from the last 180 days"
+        case .allTime: "Stats from the last 365 days"
         }
     }
 }
@@ -479,6 +619,8 @@ public struct AggregatedUsageStats: Sendable, Equatable {
     public let inputTokens: Int
     public let outputTokens: Int
     public let cachedTokens: Int
+    public let cacheReadTokens: Int
+    public let cacheWriteTokens: Int
     public let totalSessions: Int
     public let activeDays: Int
     public let currentStreakDays: Int
@@ -492,6 +634,10 @@ public struct AggregatedUsageStats: Sendable, Equatable {
     public let peakDay: ContributionCell?
     public let averageTokensPerActiveDay: Int
     public let totalWindowDays: Int
+    public let longestSessionSeconds: TimeInterval?
+    public let peakHour: Int?
+    public let funFact: String
+    public let estimatedAPICostUSD: Double
 
     public init(
         timeRange: StatsTimeRange,
@@ -512,13 +658,23 @@ public struct AggregatedUsageStats: Sendable, Equatable {
         favoriteModel: ModelBreakdown? = nil,
         peakDay: ContributionCell? = nil,
         averageTokensPerActiveDay: Int = 0,
-        totalWindowDays: Int = 0
+        totalWindowDays: Int = 0,
+        cacheReadTokens: Int? = nil,
+        cacheWriteTokens: Int = 0,
+        longestSessionSeconds: TimeInterval? = nil,
+        peakHour: Int? = nil,
+        funFact: String = "",
+        estimatedAPICostUSD: Double = 0.0
     ) {
         self.timeRange = timeRange
         self.providerFilter = providerFilter
         self.totalTokens = max(0, totalTokens)
         self.inputTokens = max(0, inputTokens)
         self.outputTokens = max(0, outputTokens)
+        let resolvedRead = max(0, cacheReadTokens ?? cachedTokens)
+        let resolvedWrite = max(0, cacheWriteTokens)
+        self.cacheReadTokens = resolvedRead
+        self.cacheWriteTokens = resolvedWrite
         self.cachedTokens = max(0, cachedTokens)
         self.totalSessions = max(0, totalSessions)
         self.activeDays = max(0, activeDays)
@@ -533,6 +689,10 @@ public struct AggregatedUsageStats: Sendable, Equatable {
         self.peakDay = peakDay
         self.averageTokensPerActiveDay = max(0, averageTokensPerActiveDay)
         self.totalWindowDays = max(0, totalWindowDays)
+        self.longestSessionSeconds = longestSessionSeconds.flatMap { $0 > 0 ? $0 : nil }
+        self.peakHour = peakHour.flatMap { (0...23).contains($0) ? $0 : nil }
+        self.funFact = funFact
+        self.estimatedAPICostUSD = max(0.0, estimatedAPICostUSD)
     }
 }
 

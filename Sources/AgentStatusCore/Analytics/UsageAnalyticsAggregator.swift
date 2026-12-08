@@ -1,7 +1,8 @@
 import Foundation
 
 /// Pure deterministic analytics aggregator computing contribution heatmaps, streaks,
-/// provider share breakdowns, top models, and top edited projects across providers.
+/// provider share breakdowns, top models, top edited projects, peak hour, longest session,
+/// cache breakdown, and playful fun facts across providers.
 public enum UsageAnalyticsAggregator {
     public static func aggregate(
         snapshots: [ProviderUsageSnapshot],
@@ -21,12 +22,15 @@ public enum UsageAnalyticsAggregator {
                 return calendar.date(byAdding: .day, value: -6, to: todayStart)
             case .thirtyDays:
                 return calendar.date(byAdding: .day, value: -29, to: todayStart)
+            case .oneEightyDays:
+                return calendar.date(byAdding: .day, value: -179, to: todayStart)
             case .allTime:
                 return nil
             }
         }()
 
-        // Per-day accumulation keyed by YYYY-MM-DD
+        let useAllTimeTotals = (timeRange == .oneEightyDays || timeRange == .allTime)
+
         struct DayAccumulator {
             var date: Date
             var tokensByProvider: [ProviderID: Int] = [:]
@@ -41,15 +45,40 @@ public enum UsageAnalyticsAggregator {
 
         var totalInputTokens = 0
         var totalOutputTokens = 0
-        var totalCachedTokens = 0
+        var totalCacheReadTokens = 0
+        var totalCacheWriteTokens = 0
+        var longestSessionSeconds: TimeInterval?
+        var combinedHourlyActivity: [Int: Int] = [:]
 
         for snapshot in filteredSnapshots {
             guard let local = snapshot.localStats else { continue }
             let provider = snapshot.provider
 
-            totalInputTokens += local.inputTokensLast7Days
-            totalOutputTokens += local.outputTokensLast7Days
-            totalCachedTokens += local.cachedTokensLast7Days
+            let providerInput = useAllTimeTotals
+                ? (local.totalInputTokensAllTime ?? local.inputTokensLast7Days)
+                : local.inputTokensLast7Days
+            let providerOutput = useAllTimeTotals
+                ? (local.totalOutputTokensAllTime ?? local.outputTokensLast7Days)
+                : local.outputTokensLast7Days
+            let providerCacheRead = useAllTimeTotals
+                ? (local.totalCacheReadTokensAllTime ?? local.cachedTokensLast7Days)
+                : local.cachedTokensLast7Days
+            let providerCacheWrite = useAllTimeTotals
+                ? (local.totalCacheWriteTokensAllTime ?? local.cacheWriteTokensLast7Days)
+                : local.cacheWriteTokensLast7Days
+
+            totalInputTokens += providerInput
+            totalOutputTokens += providerOutput
+            totalCacheReadTokens += providerCacheRead
+            totalCacheWriteTokens += providerCacheWrite
+
+            if let duration = local.longestSessionSeconds, duration > 0 {
+                longestSessionSeconds = longestSessionSeconds.map { max($0, duration) } ?? duration
+            }
+
+            for (hour, count) in local.hourlyActivity where (0...23).contains(hour) && count > 0 {
+                combinedHourlyActivity[hour, default: 0] += count
+            }
 
             var points = local.dailyActivity
             if points.isEmpty && (local.totalTokensToday > 0 || local.sessionsToday > 0) {
@@ -97,12 +126,28 @@ public enum UsageAnalyticsAggregator {
                 summedProviderSessions = local.sessionsLast7Days
             }
 
+            // For 180D / 1Y, elevate with lifetime all-time totals when larger than daily activity sums
+            // (e.g. multi-month stats-cache.json lifetime token/session counters).
+            if useAllTimeTotals {
+                let allTimeTokenSum = (local.totalInputTokensAllTime ?? 0)
+                    + (local.totalOutputTokensAllTime ?? 0)
+                    + (local.totalCacheReadTokensAllTime ?? 0)
+                    + (local.totalCacheWriteTokensAllTime ?? 0)
+                if allTimeTokenSum > summedProviderTokens {
+                    summedProviderTokens = allTimeTokenSum
+                }
+                if let allTimeSessions = local.totalSessionsAllTime, allTimeSessions > summedProviderSessions {
+                    summedProviderSessions = allTimeSessions
+                }
+            }
+
             providerTokens[provider, default: 0] += summedProviderTokens
             providerSessions[provider, default: 0] += summedProviderSessions
         }
 
         let totalTokens = providerTokens.values.reduce(0, +)
         let totalSessions = providerSessions.values.reduce(0, +)
+        let totalCachedTokens = totalCacheReadTokens + totalCacheWriteTokens
 
         // Build contiguous contribution grid for `gridDays` ending today
         var rawGrid: [(id: String, date: Date, tokens: Int, sessions: Int, dominant: ProviderID?)] = []
@@ -144,7 +189,7 @@ public enum UsageAnalyticsAggregator {
             )
         }
 
-        // Active days and streaks across all active dates within selected range
+        // Active days and streaks across active dates within selected range
         let activeDates: Set<Date> = Set(
             dayMap.values
                 .filter { $0.totalTokens > 0 || $0.totalSessions > 0 }
@@ -157,7 +202,7 @@ public enum UsageAnalyticsAggregator {
             calendar: calendar
         )
 
-        // Provider shares
+        // Provider shares (most used -> least used)
         let shareCandidates: [ProviderID] = {
             if let single = providerFilter.providerID {
                 return [single]
@@ -191,10 +236,8 @@ public enum UsageAnalyticsAggregator {
 
         let mostUsedProvider = providerShares.first(where: { $0.tokens > 0 || $0.sessions > 0 })?.provider
 
-        // Most used models (merged across filtered providers)
+        // Most used models & projects (most used -> least used)
         let mostUsedModels = mergeModels(from: filteredSnapshots)
-
-        // Most edited projects (merged across filtered providers)
         let mostEditedProjects = mergeProjects(from: filteredSnapshots)
 
         let favoriteModel = mostUsedModels.first
@@ -210,6 +253,28 @@ public enum UsageAnalyticsAggregator {
                 return lhs.date < rhs.date
             }
         let averageTokensPerActiveDay = activeDays > 0 ? totalTokens / activeDays : 0
+
+        let peakHour: Int? = combinedHourlyActivity
+            .max { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value < rhs.value }
+                return lhs.key > rhs.key
+            }?
+            .key
+
+        let funFact = makeFunFact(
+            longestSessionSeconds: longestSessionSeconds,
+            totalTokens: totalTokens
+        )
+
+        let estimatedAPICostUSD = estimateAPICostUSD(
+            mostUsedModels: mostUsedModels,
+            mostUsedProvider: mostUsedProvider,
+            totalTokens: totalTokens,
+            inputTokens: totalInputTokens,
+            outputTokens: totalOutputTokens,
+            cacheReadTokens: totalCacheReadTokens,
+            cacheWriteTokens: totalCacheWriteTokens
+        )
 
         return AggregatedUsageStats(
             timeRange: timeRange,
@@ -230,8 +295,180 @@ public enum UsageAnalyticsAggregator {
             favoriteModel: favoriteModel,
             peakDay: peakDay,
             averageTokensPerActiveDay: averageTokensPerActiveDay,
-            totalWindowDays: gridDays
+            totalWindowDays: gridDays,
+            cacheReadTokens: totalCacheReadTokens,
+            cacheWriteTokens: totalCacheWriteTokens,
+            longestSessionSeconds: longestSessionSeconds,
+            peakHour: peakHour,
+            funFact: funFact,
+            estimatedAPICostUSD: estimatedAPICostUSD
         )
+    }
+
+    // MARK: - API Cost Estimation (O(1) arithmetic)
+
+    private struct ModelAPIRate {
+        let inputPerM: Double
+        let outputPerM: Double
+        let cacheReadPerM: Double
+        let cacheWritePerM: Double
+
+        static let blendedFallback = ModelAPIRate(
+            inputPerM: 2.0,
+            outputPerM: 10.0,
+            cacheReadPerM: 0.30,
+            cacheWritePerM: 3.75
+        )
+    }
+
+    private static func apiRate(forModelName name: String) -> ModelAPIRate {
+        let lower = name.lowercased()
+        if lower.contains("opus") {
+            if lower.contains("4.5") || lower.contains("4-5")
+                || lower.contains("4.6") || lower.contains("4-6")
+                || lower.contains("opus-5") || lower.contains("opus 5") {
+                return ModelAPIRate(inputPerM: 5.0, outputPerM: 25.0, cacheReadPerM: 0.50, cacheWritePerM: 6.25)
+            }
+            return ModelAPIRate(inputPerM: 15.0, outputPerM: 75.0, cacheReadPerM: 1.50, cacheWritePerM: 18.75)
+        }
+        if lower.contains("sonnet") {
+            return ModelAPIRate(inputPerM: 3.0, outputPerM: 15.0, cacheReadPerM: 0.30, cacheWritePerM: 3.75)
+        }
+        if lower.contains("haiku") {
+            return ModelAPIRate(inputPerM: 0.80, outputPerM: 4.0, cacheReadPerM: 0.08, cacheWritePerM: 1.0)
+        }
+        if lower.contains("codex") || lower.contains("gpt-5") || lower.contains("o3") || lower.contains("o4") || lower.contains("gpt-4") {
+            return ModelAPIRate(inputPerM: 2.0, outputPerM: 8.0, cacheReadPerM: 0.50, cacheWritePerM: 2.0)
+        }
+        if lower.contains("gemini") {
+            if lower.contains("flash") {
+                return ModelAPIRate(inputPerM: 0.15, outputPerM: 0.60, cacheReadPerM: 0.0375, cacheWritePerM: 0.15)
+            }
+            return ModelAPIRate(inputPerM: 1.25, outputPerM: 10.0, cacheReadPerM: 0.31, cacheWritePerM: 1.25)
+        }
+        return .blendedFallback
+    }
+
+    private static func fallbackRate(for provider: ProviderID?) -> ModelAPIRate {
+        switch provider {
+        case .claude:
+            return ModelAPIRate(inputPerM: 3.0, outputPerM: 15.0, cacheReadPerM: 0.30, cacheWritePerM: 3.75)
+        case .codex:
+            return ModelAPIRate(inputPerM: 2.0, outputPerM: 8.0, cacheReadPerM: 0.50, cacheWritePerM: 2.0)
+        case .antigravity:
+            return ModelAPIRate(inputPerM: 1.25, outputPerM: 10.0, cacheReadPerM: 0.31, cacheWritePerM: 1.25)
+        case nil:
+            return .blendedFallback
+        }
+    }
+
+    private static func estimateAPICostUSD(
+        mostUsedModels: [ModelBreakdown],
+        mostUsedProvider: ProviderID?,
+        totalTokens: Int,
+        inputTokens: Int,
+        outputTokens: Int,
+        cacheReadTokens: Int,
+        cacheWriteTokens: Int
+    ) -> Double {
+        let perMillion = 1_000_000.0
+        var cost = 0.0
+        var attributedInput = 0
+        var attributedOutput = 0
+        var attributedCacheRead = 0
+
+        for model in mostUsedModels {
+            let rate = apiRate(forModelName: model.name)
+            let mIn = max(0, model.inputTokens ?? 0)
+            let mOut = max(0, (model.outputTokens ?? 0) + (model.reasoningTokens ?? 0))
+            let mCache = max(0, model.cachedTokens ?? 0)
+            guard mIn > 0 || mOut > 0 || mCache > 0 else { continue }
+
+            cost += (Double(mIn) / perMillion) * rate.inputPerM
+            cost += (Double(mOut) / perMillion) * rate.outputPerM
+            cost += (Double(mCache) / perMillion) * rate.cacheReadPerM
+
+            attributedInput += mIn
+            attributedOutput += mOut
+            attributedCacheRead += mCache
+        }
+
+        let remainderRate = mostUsedModels.first.map { apiRate(forModelName: $0.name) }
+            ?? fallbackRate(for: mostUsedProvider)
+
+        let extraInput = max(0, inputTokens - attributedInput)
+        let extraOutput = max(0, outputTokens - attributedOutput)
+        let extraCacheRead = max(0, cacheReadTokens - attributedCacheRead)
+        let extraCacheWrite = max(0, cacheWriteTokens)
+
+        cost += (Double(extraInput) / perMillion) * remainderRate.inputPerM
+        cost += (Double(extraOutput) / perMillion) * remainderRate.outputPerM
+        cost += (Double(extraCacheRead) / perMillion) * remainderRate.cacheReadPerM
+        cost += (Double(extraCacheWrite) / perMillion) * remainderRate.cacheWritePerM
+
+        // If totalTokens comes from dailyActivity without in/out/cache split, price the unsplit remainder cleanly.
+        let accountedTotal = max(attributedInput, inputTokens)
+            + max(attributedOutput, outputTokens)
+            + max(attributedCacheRead, cacheReadTokens)
+            + extraCacheWrite
+        let unsplitTokens = max(0, totalTokens - accountedTotal)
+        if unsplitTokens > 0 {
+            let unsplitInput = Double(unsplitTokens) * 0.80
+            let unsplitOutput = Double(unsplitTokens) * 0.20
+            cost += (unsplitInput / perMillion) * remainderRate.inputPerM
+            cost += (unsplitOutput / perMillion) * remainderRate.outputPerM
+        }
+
+        return max(0.0, cost)
+    }
+
+    // MARK: - Fun Fact
+
+    private static func makeFunFact(
+        longestSessionSeconds: TimeInterval?,
+        totalTokens: Int
+    ) -> String {
+        if let longest = longestSessionSeconds, longest >= 1_800 {
+            let abbeyRoadSeconds = 2_820.0   // 47m
+            let inceptionSeconds = 8_880.0   // 148m
+
+            if longest >= 28_200.0 {
+                let multiple = formatMultiple(longest / abbeyRoadSeconds)
+                return "Your longest session is \(multiple) longer than listening to Abbey Road"
+            } else if longest >= inceptionSeconds {
+                let multiple = formatMultiple(longest / inceptionSeconds)
+                return "Your longest session is \(multiple) longer than watching Inception"
+            } else if longest >= abbeyRoadSeconds {
+                let multiple = formatMultiple(longest / abbeyRoadSeconds)
+                return "Your longest session is \(multiple) longer than listening to Abbey Road"
+            } else {
+                return "Your longest session ran \(UsageFormatters.formatSessionDuration(longest)) straight"
+            }
+        }
+
+        if totalTokens >= 100_000 {
+            let warAndPeaceTokens = 750_000.0
+            let ratio = Double(totalTokens) / warAndPeaceTokens
+            if ratio >= 1.0 {
+                return "You've processed \(formatMultiple(ratio)) the length of War and Peace"
+            } else {
+                let percent = max(1, Int((ratio * 100.0).rounded()))
+                return "You've processed ~\(percent)% the length of War and Peace"
+            }
+        }
+
+        return "Every token counts — keep your coding streak alive"
+    }
+
+    private static func formatMultiple(_ ratio: Double) -> String {
+        if ratio >= 10.0 {
+            return "~\(Int(ratio.rounded()))x"
+        }
+        let rounded = (ratio * 10.0).rounded() / 10.0
+        if rounded.truncatingRemainder(dividingBy: 1.0) == 0 {
+            return "~\(Int(rounded))x"
+        }
+        return String(format: "~%.1fx", rounded)
     }
 
     // MARK: - Helpers
@@ -283,7 +520,6 @@ public enum UsageAnalyticsAggregator {
     ) -> (current: Int, longest: Int) {
         guard !activeDates.isEmpty else { return (0, 0) }
 
-        // Current streak: count backwards from today (or yesterday if today isn't active yet)
         var current = 0
         let yesterdayStart = calendar.date(byAdding: .day, value: -1, to: todayStart) ?? todayStart
         var cursor: Date? = activeDates.contains(todayStart)
@@ -295,7 +531,6 @@ public enum UsageAnalyticsAggregator {
             cursor = calendar.date(byAdding: .day, value: -1, to: day)
         }
 
-        // Longest streak across sorted active dates
         let sorted = activeDates.sorted()
         var longest = 0
         var run = 0

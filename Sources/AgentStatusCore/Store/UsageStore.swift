@@ -43,14 +43,14 @@ public final class UsageStore {
     public private(set) var refreshingProviders: Set<ProviderID> = []
     public private(set) var lastUpdatedAt: Date?
 
-    public var statsTimeRange: StatsTimeRange = .thirtyDays
+    public var statsTimeRange: StatsTimeRange = .oneEightyDays
     public var statsProviderFilter: StatsProviderFilter = .all
 
     public init(
         settings: AppSettings,
         providers: [any UsageProvider]? = nil,
         activeAgentMonitor: (any ActiveAgentMonitoring)? = nil,
-        activeAgentPollIntervalSeconds: TimeInterval = 10.0,
+        activeAgentPollIntervalSeconds: TimeInterval = 15.0,
         nowProvider: @escaping @Sendable () -> Date = Date.init
     ) {
         self.settings = settings
@@ -176,15 +176,19 @@ public final class UsageStore {
         let now = nowProvider()
         let monitor = activeAgentMonitor
 
-        async let sampledAgents = monitor.sampleActiveAgents(now: now)
+        async let sampledAgents = Task.detached(priority: .utility) {
+            await monitor.sampleActiveAgents(now: now)
+        }.value
 
         let fetched: [ProviderUsageSnapshot] = await withTaskGroup(
             of: ProviderUsageSnapshot.self,
             returning: [ProviderUsageSnapshot].self
         ) { group in
             for provider in targetProviders {
-                group.addTask {
-                    await provider.fetchSnapshot(now: now)
+                group.addTask(priority: .utility) {
+                    await Task.detached(priority: .utility) {
+                        await provider.fetchSnapshot(now: now)
+                    }.value
                 }
             }
             var results: [ProviderUsageSnapshot] = []
@@ -212,14 +216,19 @@ public final class UsageStore {
         }
 
         let now = nowProvider()
-        let incoming = await provider.fetchSnapshot(now: now)
+        let incoming = await Task.detached(priority: .utility) {
+            await provider.fetchSnapshot(now: now)
+        }.value
         applyIncomingSnapshot(incoming)
         lastUpdatedAt = now
     }
 
     public func refreshActiveAgents() async {
         let now = nowProvider()
-        activeAgents = await activeAgentMonitor.sampleActiveAgents(now: now)
+        let monitor = activeAgentMonitor
+        activeAgents = await Task.detached(priority: .utility) {
+            await monitor.sampleActiveAgents(now: now)
+        }.value
     }
 
     /// Injects deterministic snapshots for headless `--render-preview` CLI captures and unit tests.
