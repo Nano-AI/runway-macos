@@ -2,13 +2,15 @@
 
 <div align="center">
 
-[![Contributors][contributors-shield]][contributors-url]
-[![Forks][forks-shield]][forks-url]
-[![Stargazers][stars-shield]][stars-url]
-[![Issues][issues-shield]][issues-url]
-[![MIT License][license-shield]][license-url]
-[![macOS 14+][macos-shield]][releases-url]
-[![Swift 6][swift-shield]][swift-url]
+<p>
+  <a href="https://github.com/Nano-AI/runway-macos/releases/latest"><img src="https://img.shields.io/github/v/release/Nano-AI/runway-macos?style=flat-square&color=DE7356" alt="Latest Release" /></a>
+  <a href="https://github.com/Nano-AI/runway-macos/stargazers"><img src="https://img.shields.io/github/stars/Nano-AI/runway-macos?style=flat-square" alt="Stargazers" /></a>
+  <a href="https://github.com/Nano-AI/runway-macos/network/members"><img src="https://img.shields.io/github/forks/Nano-AI/runway-macos?style=flat-square" alt="Forks" /></a>
+  <a href="https://github.com/Nano-AI/runway-macos/issues"><img src="https://img.shields.io/github/issues/Nano-AI/runway-macos?style=flat-square" alt="Issues" /></a>
+  <a href="https://github.com/Nano-AI/runway-macos/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" /></a>
+  <a href="https://github.com/Nano-AI/runway-macos/releases/latest"><img src="https://img.shields.io/badge/macOS-14%2B-000000?style=flat-square&logo=apple&logoColor=white" alt="macOS 14+" /></a>
+  <a href="https://www.swift.org/"><img src="https://img.shields.io/badge/Swift-6.0-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift 6.0" /></a>
+</p>
 
 <br />
 
@@ -94,25 +96,34 @@
     <td align="center"><img src="docs/screenshots/stats-dark.png" alt="Runway Stats Dark Mode" width="420" /></td>
     <td align="center"><img src="docs/screenshots/stats-light.png" alt="Runway Stats Light Mode" width="420" /></td>
   </tr>
+  <tr>
+    <th align="center" colspan="2">One-Click Visual Share Card (Copied to Clipboard as <code>@2x</code> PNG)</th>
+  </tr>
+  <tr>
+    <td align="center" colspan="2"><img src="docs/screenshots/stats-share-card.png" alt="Runway Shareable Stats Card" width="620" /></td>
+  </tr>
 </table>
 
 ### Key Highlights
 
 - **Native macOS `MenuBarExtra`**: Translucent vibrancy chrome, crisp Light & Dark mode contrast, monospaced digits, and zero Electron overhead.
+- **3-Icon Compact % Menu Bar Mode**: Show the 3 official mini logos paired directly with each tool's live percentage (`[Claude] 92%  [Codex] 78%  [Antigravity] 34%`) right in your top-right menu bar, or switch to the 3-bar template gauge or minimal icon.
 - **Zero Internal Scrolling**: Dynamic auto-sizing popover shows every enabled provider, expanded breakdown, and full `/stats` analytics at once without nested scrollbars.
 - **Most Used &rarr; Least Used Ordering**: Providers, active agent chips, model breakdowns, and edited projects automatically sort from highest activity to lowest so what matters most is always at the top.
 - **Live Running Coding Agents Monitor**: Samples active `claude`, `codex` / `codex-rs`, and `agy` CLI processes plus active Antigravity brain sessions every 10 seconds.
-- **Claude Code `/stats` Parity**: `7D` / `30D` / `All` and provider filters, square-tile contribution heatmap with month & weekday labels, favorite model, active days (`X / Y`), current & best streaks, peak day, token mix, and side-by-side Most Used Models & Most Edited Projects.
-- **Official Bundled Logos**: Authentic full-color Antigravity, Codex, and Claude icons paired with a cohesive monochrome/graphite palette that only escalates semantically at `&ge; 75%` (amber) and `&ge; 90%` (red).
+- **Claude Code `/stats` Parity & One-Click Visual Share Card**: `7D` / `30D` / `180D` / `1Y` and provider filters, dot-matrix activity heatmap with warm terracotta intensity bars, favorite model, total tokens (`Input · Output · Cache read · Cache write`), longest session, streaks, peak hour, playful fun-fact line, Most Used Models & Most Edited Projects, and **Copy Card** (renders a `@2x` PNG share card straight to your macOS clipboard alongside a plain-text fallback).
+- **Daily vs Weekly Visibility**: Each provider card shows primary session & weekly quota bars plus a subtle `Today vs 7d` burn readout right on the card, with clean plan badges including Codex **`Pro (5x)`**.
 - **Local-First & Read-Only Privacy**: Zero third-party servers, zero telemetry, zero external Swift package dependencies — credentials and local logs stay strictly on your Mac.
 
 ### Built With
 
-[![Swift 6][swift-badge]][swift-url]
-[![SwiftUI][swiftui-badge]][swiftui-url]
-[![AppKit][appkit-badge]][appkit-url]
-[![ServiceManagement][sm-badge]][sm-url]
-[![macOS 14+][macos-badge]][releases-url]
+<p>
+  <a href="https://www.swift.org/"><img src="https://img.shields.io/badge/Swift_6-F05138?style=for-the-badge&logo=swift&logoColor=white" alt="Swift 6" /></a>
+  <a href="https://developer.apple.com/xcode/swiftui/"><img src="https://img.shields.io/badge/SwiftUI-0D96F6?style=for-the-badge&logo=swift&logoColor=white" alt="SwiftUI" /></a>
+  <a href="https://developer.apple.com/documentation/appkit"><img src="https://img.shields.io/badge/AppKit-1D1D1F?style=for-the-badge&logo=apple&logoColor=white" alt="AppKit" /></a>
+  <a href="https://developer.apple.com/documentation/servicemanagement"><img src="https://img.shields.io/badge/ServiceManagement-5E5CE6?style=for-the-badge&logo=apple&logoColor=white" alt="ServiceManagement" /></a>
+  <a href="https://github.com/Nano-AI/runway-macos/releases/latest"><img src="https://img.shields.io/badge/macOS-14%2B-333333?style=for-the-badge&logo=apple&logoColor=white" alt="macOS 14+" /></a>
+</p>
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -128,7 +139,7 @@
 
 ### Option 1: Download Prebuilt Release
 
-1. Open the [Latest Release][releases-url] page on GitHub.
+1. Open the [Latest Release](https://github.com/Nano-AI/runway-macos/releases/latest) page on GitHub.
 2. Download `Runway-v0.1.0-macos-arm64.zip` (and optionally verify its SHA-256 checksum).
 3. Unzip the archive and drag **`Runway.app`** into `/Applications`.
 4. Launch **Runway** from `/Applications` — it appears immediately in your top-right menu bar.
@@ -170,17 +181,18 @@ All available `Makefile` targets:
 Configure the top-right status bar appearance inside Settings (`⌘,`):
 
 - **Bars** *(default)* — Crisp `@2x` template 3-bar vertical micro-gauge for **A · X · C** that adapts automatically to Light/Dark menu bars and tinted wallpapers.
-- **Compact** — Inline monospaced percentages (e.g., `A 34 · X 78 · C 92`), switching cleanly between **Used %** and **Remaining %**.
+- **Compact** — Official full-color mini logos paired directly with live monospaced percentages (`[Claude] 92%  [Codex] 78%  [Antigravity] 34%`), ordered most used &rarr; least used, switching cleanly between **Used %** and **Remaining %**.
 - **Icon** — Minimal single template glyph.
 
 ### Usage & Stats Views
 
-- **Usage Tab**: Displays the **Live Running Agents** strip (total running count + per-tool badges) above expandable provider cards ordered dynamically from **most used &rarr; least used**. Click any card to inspect model-tier usage, extra credits, local token/session counts, and quick actions (`Copy`, `Open`, `Refresh`).
-- **Stats Tab**: Mirrors Claude Code's `/stats` dashboard across all three tools:
-  - **Filters**: `Last 7d` / `Last 30d` / `All` and `All` / `AGY` / `Codex` / `Claude`.
-  - **Activity Heatmap**: Square-tile emerald contribution graph with month & weekday labels and `Less ··· More` intensity scale (`0–4`).
-  - **Key Metrics Grid**: Favorite model, total tokens (`In · Out · Cache`), total sessions & average tokens per active day, active days (`X / Y`), current & best streaks, and peak day.
-  - **Tool Share & Leaderboards**: Proportional provider share bar plus side-by-side **Most Used Models** and **Most Edited Projects** ranked most used &rarr; least used.
+- **Usage Tab**: Displays the **Live Running Agents** strip (total running count + per-tool badges) above expandable provider cards ordered dynamically from **most used &rarr; least used**. Each card shows session & weekly quota bars, reset countdowns, and a compact `Today vs 7d` comparison; click any card to inspect model-tier usage, extra credits, local token/session counts, and quick actions (`Copy`, `Open`, `Refresh`).
+- **Stats Tab**: Mirrors and elevates Claude Code's `/stats` dashboard across all three tools:
+  - **Filters**: `7D` / `30D` / `180D` / `1Y` and `All` / `AGY` / `Codex` / `Claude`.
+  - **Copy Card**: One-click button that renders a crisp `@2x` PNG share card straight to your macOS clipboard (alongside a plain-text summary fallback) so you can paste it directly into Slack, Discord, X, or GitHub.
+  - **Dot-Matrix Activity Heatmap**: Subtle center dots for idle days and warm terracotta intensity bars (`0–4`) with month headers, `Mon` / `Wed` / `Fri` labels, and `Less ··· More` legend.
+  - **Claude Code `/stats` Metrics**: Favorite model, total tokens (`Input · Output · Cache read · Cache write`), sessions, longest session duration, current & longest streaks, active days (`X/Y`), peak hour (`14:00-15:00`), and a playful fun-fact line.
+  - **Tool Share & Leaderboards**: Proportional provider share strip plus side-by-side **Most Used Models** and **Most Edited Projects** ranked most used &rarr; least used.
 
 ### Keyboard Shortcuts
 
@@ -203,9 +215,9 @@ All credentials and local logs stay **strictly on your Mac** and are read **read
 
 | Provider | Primary Live Source | Local History, Projects & Active Agent Detection |
 | :--- | :--- | :--- |
-| **Antigravity** | Official `agy usage --json` CLI (fallback: `agy -p "/usage" --output-format json`) | Bounded 90-day scan of `~/.gemini/antigravity/brain/<conversation-id>/` timestamps & `transcript.jsonl` workspace metadata; live `agy` CLI processes & recently active brain sessions (`&le; 120s`) |
-| **Codex** | `GET https://chatgpt.com/backend-api/wham/usage` via `$CODEX_HOME/auth.json` or `~/.codex/auth.json` | Bounded 90-day scan of `~/.codex/sessions/**/*.jsonl` (deduplicated per-rollout cumulative `token_count`, `session_meta`/`turn_context` `cwd` projects, and last server-reported `rate_limits`); active `codex` / `codex-rs` processes |
-| **Claude** | `GET https://api.anthropic.com/api/oauth/usage` via macOS Keychain (`Claude Code-credentials`) or `~/.claude/.credentials.json` | `~/.claude/stats-cache.json` (`dailyActivity` + `dailyModelTokens`) merged with bounded 90-day scan of `~/.claude/projects/**/*.jsonl` (per-model tokens, daily buckets, and `cwd` projects); active `claude` CLI processes |
+| **Antigravity** | Official `agy usage --json` CLI (fallback: `agy -p "/usage" --output-format json`) | Bounded 180-day scan of `~/.gemini/antigravity/brain/<conversation-id>/` timestamps, durations, hourly activity & `transcript.jsonl` workspace metadata; live `agy` CLI processes & recently active brain sessions (`&le; 120s`) |
+| **Codex** | `GET https://chatgpt.com/backend-api/wham/usage` via `$CODEX_HOME/auth.json` or `~/.codex/auth.json` (maps `prolite` &rarr; **`Pro (5x)`**) | Bounded 180-day scan of `~/.codex/sessions/**/*.jsonl` (deduplicated per-rollout cumulative `token_count`, session durations, hourly buckets, `session_meta`/`turn_context` `cwd` projects, and last server-reported `rate_limits`); active `codex` / `codex-rs` processes |
+| **Claude** | `GET https://api.anthropic.com/api/oauth/usage` via macOS Keychain (`Claude Code-credentials`) or `~/.claude/.credentials.json` | `~/.claude/stats-cache.json` (`dailyActivity`, `dailyModelTokens`, `hourCounts`, `longestSession`, lifetime `modelUsage`) merged with bounded 180-day scan of `~/.claude/projects/**/*.jsonl` (cache read/write, per-model tokens, hourly activity, and `cwd` projects); active `claude` CLI processes |
 
 When launched as a GUI `.app` bundle (where macOS LaunchServices supplies a minimal `PATH`), Runway automatically searches `~/.local/bin`, `~/.gemini/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, and `/usr/bin`. You can also configure a custom **`agy CLI Path`** override directly in Settings (`⌘,`).
 
@@ -226,16 +238,16 @@ When launched as a GUI `.app` bundle (where macOS LaunchServices supplies a mini
 ## Roadmap
 
 - [x] Native macOS 14+ `MenuBarExtra` app with zero external dependencies (`Swift 6`)
-- [x] Live quota & reset countdowns for Antigravity, Codex, and Claude
-- [x] Official full-color bundled provider logos & monochrome/graphite severity palette
+- [x] Live quota & reset countdowns for Antigravity, Codex (`Pro (5x)`), and Claude
+- [x] Official full-color bundled provider logos & 3-icon Compact % menu bar mode
 - [x] Live running coding agent monitor (`claude`, `codex`, `agy` & active brain sessions)
 - [x] Dynamic most-used &rarr; least-used ordering with zero internal scrolling
-- [x] Claude Code `/stats` tab with contribution heatmap, streaks, favorite model, and top projects
+- [x] Claude Code `/stats` tab (`7D / 30D / 180D / 1Y`, dot-matrix heatmap, longest session, peak hour, cache read/write, fun fact) & one-click `@2x` PNG visual share card
 - [ ] Optional macOS notifications when a provider crosses warning/critical thresholds or resets
 - [ ] Exportable weekly/monthly usage reports (Markdown / CSV)
 - [ ] Homebrew Cask formula for one-command installation
 
-See the [open issues][issues-url] for a full list of proposed features and known issues.
+See the [open issues](https://github.com/Nano-AI/runway-macos/issues) for a full list of proposed features and known issues.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -272,27 +284,3 @@ Distributed under the **MIT License**. See [`LICENSE`](LICENSE) for full details
 - [Shields.io](https://shields.io) for README status badges
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-<!-- MARKDOWN LINKS & IMAGES -->
-[contributors-shield]: https://img.shields.io/github/contributors/Nano-AI/runway-macos.svg?style=flat-square
-[contributors-url]: https://github.com/Nano-AI/runway-macos/graphs/contributors
-[forks-shield]: https://img.shields.io/github/forks/Nano-AI/runway-macos.svg?style=flat-square
-[forks-url]: https://github.com/Nano-AI/runway-macos/network/members
-[stars-shield]: https://img.shields.io/github/stars/Nano-AI/runway-macos.svg?style=flat-square
-[stars-url]: https://github.com/Nano-AI/runway-macos/stargazers
-[issues-shield]: https://img.shields.io/github/issues/Nano-AI/runway-macos.svg?style=flat-square
-[issues-url]: https://github.com/Nano-AI/runway-macos/issues
-[license-shield]: https://img.shields.io/github/license/Nano-AI/runway-macos.svg?style=flat-square
-[license-url]: https://github.com/Nano-AI/runway-macos/blob/main/LICENSE
-[macos-shield]: https://img.shields.io/badge/macOS-14%2B-000000?style=flat-square&logo=apple&logoColor=white
-[swift-shield]: https://img.shields.io/badge/Swift-6.0-F05138?style=flat-square&logo=swift&logoColor=white
-[releases-url]: https://github.com/Nano-AI/runway-macos/releases/latest
-[swift-url]: https://www.swift.org/
-[swift-badge]: https://img.shields.io/badge/Swift_6-F05138?style=for-the-badge&logo=swift&logoColor=white
-[swiftui-badge]: https://img.shields.io/badge/SwiftUI-0D96F6?style=for-the-badge&logo=swift&logoColor=white
-[swiftui-url]: https://developer.apple.com/xcode/swiftui/
-[appkit-badge]: https://img.shields.io/badge/AppKit-1D1D1F?style=for-the-badge&logo=apple&logoColor=white
-[appkit-url]: https://developer.apple.com/documentation/appkit
-[sm-badge]: https://img.shields.io/badge/ServiceManagement-5E5CE6?style=for-the-badge&logo=apple&logoColor=white
-[sm-url]: https://developer.apple.com/documentation/servicemanagement
-[macos-badge]: https://img.shields.io/badge/macOS_14%2B-000000?style=for-the-badge&logo=apple&logoColor=white
