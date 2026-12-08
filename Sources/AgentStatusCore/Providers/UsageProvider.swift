@@ -532,7 +532,10 @@ public enum PreviewDataFactory {
             provider: ProviderID,
             daysBack: Int,
             baseTokens: Int,
-            seedOffset: Int
+            seedOffset: Int,
+            primaryModel: String,
+            secondaryModel: String? = nil,
+            projectPaths: [String]
         ) -> [DailyActivityPoint] {
             var points: [DailyActivityPoint] = []
             for daysAgo in 0..<daysBack {
@@ -556,13 +559,50 @@ public enum PreviewDataFactory {
                 let boost = daysAgo == 2 ? 2.4 : (daysAgo < 35 ? 1.35 : 0.75)
                 let tokens = Int(Double(baseTokens) * multiplier * boost)
                 let sessions = max(1, Int((multiplier * 4.0 * boost).rounded()))
+
+                let inTok = Int(Double(tokens) * 0.14)
+                let outTok = Int(Double(tokens) * 0.04)
+                let cacheWriteTok = Int(Double(tokens) * 0.10)
+                let cacheReadTok = max(0, tokens - inTok - outTok - cacheWriteTok)
+
+                var modelMap: [String: Int] = [:]
+                if let secondary = secondaryModel {
+                    let primaryShare = Int(Double(tokens) * 0.65)
+                    modelMap[primaryModel] = primaryShare
+                    modelMap[secondary] = max(0, tokens - primaryShare)
+                } else {
+                    modelMap[primaryModel] = tokens
+                }
+
+                var projectMap: [String: Int] = [:]
+                if !projectPaths.isEmpty {
+                    let primaryPath = projectPaths[0]
+                    if projectPaths.count > 1 && sessions >= 2 {
+                        let secondaryIdx = 1 + (daysAgo % (projectPaths.count - 1))
+                        let primarySessions = max(1, (sessions + 1) / 2)
+                        let secondarySessions = max(0, sessions - primarySessions)
+                        projectMap[primaryPath] = primarySessions
+                        if secondarySessions > 0 {
+                            projectMap[projectPaths[secondaryIdx]] = secondarySessions
+                        }
+                    } else {
+                        projectMap[primaryPath] = sessions
+                    }
+                }
+
                 points.append(DailyActivityPoint(
                     id: DailyActivityPoint.dateKey(for: day, calendar: calendar),
                     date: day,
                     provider: provider,
                     sessions: sessions,
                     tokens: tokens,
-                    requests: sessions * 14
+                    requests: sessions * 14,
+                    inputTokens: inTok,
+                    outputTokens: outTok,
+                    cacheReadTokens: cacheReadTok,
+                    cacheWriteTokens: cacheWriteTok,
+                    modelTokens: modelMap,
+                    projectSessions: projectMap
                 ))
             }
             return points
@@ -584,7 +624,14 @@ public enum PreviewDataFactory {
                 windowDurationSeconds: 604_800,
                 resetsAt: now.addingTimeInterval(4 * 86_400 + 5 * 3_600)
             )
-            let daily = makeDenseSeries(provider: .antigravity, daysBack: 190, baseTokens: 320_000, seedOffset: 1)
+            let daily = makeDenseSeries(
+                provider: .antigravity,
+                daysBack: 190,
+                baseTokens: 320_000,
+                seedOffset: 1,
+                primaryModel: "Gemini 2.5 Pro",
+                projectPaths: ["/Users/dev/runway-macos", "/Users/dev/atlas-web"]
+            )
             return ProviderUsageSnapshot(
                 provider: .antigravity,
                 status: ProviderStatus.classify(usedPercent: primary.usedPercent),
@@ -672,7 +719,14 @@ public enum PreviewDataFactory {
                 windowDurationSeconds: 604_800,
                 resetsAt: now.addingTimeInterval(2 * 86_400 + 11 * 3_600)
             )
-            let daily = makeDenseSeries(provider: .codex, daysBack: 190, baseTokens: 680_000, seedOffset: 2)
+            let daily = makeDenseSeries(
+                provider: .codex,
+                daysBack: 190,
+                baseTokens: 680_000,
+                seedOffset: 2,
+                primaryModel: "GPT-5 Codex",
+                projectPaths: ["/Users/dev/runway-macos", "/Users/dev/core-api"]
+            )
             return ProviderUsageSnapshot(
                 provider: .codex,
                 status: ProviderStatus.classify(usedPercent: primary.usedPercent),
@@ -765,7 +819,15 @@ public enum PreviewDataFactory {
                 windowDurationSeconds: 604_800,
                 resetsAt: now.addingTimeInterval(3 * 86_400 + 6 * 3_600)
             )
-            let daily = makeDenseSeries(provider: .claude, daysBack: 190, baseTokens: 1_240_000, seedOffset: 3)
+            let daily = makeDenseSeries(
+                provider: .claude,
+                daysBack: 190,
+                baseTokens: 1_240_000,
+                seedOffset: 3,
+                primaryModel: "Claude Opus 4",
+                secondaryModel: "Claude Sonnet 4",
+                projectPaths: ["/Users/dev/runway-macos", "/Users/dev/design-system", "/Users/dev/core-api"]
+            )
             return ProviderUsageSnapshot(
                 provider: .claude,
                 status: ProviderStatus.classify(usedPercent: primary.usedPercent),

@@ -338,6 +338,14 @@ public struct DailyActivityPoint: Codable, Sendable, Equatable, Identifiable {
     public let sessions: Int
     public let tokens: Int
     public let requests: Int
+    public let inputTokens: Int
+    public let outputTokens: Int
+    public let cacheReadTokens: Int
+    public let cacheWriteTokens: Int
+    /// Per-day total tokens keyed by model display name or ID.
+    public let modelTokens: [String: Int]
+    /// Per-day top-level session counts keyed by normalized project path.
+    public let projectSessions: [String: Int]
 
     public init(
         id: String,
@@ -345,7 +353,13 @@ public struct DailyActivityPoint: Codable, Sendable, Equatable, Identifiable {
         provider: ProviderID,
         sessions: Int = 0,
         tokens: Int = 0,
-        requests: Int = 0
+        requests: Int = 0,
+        inputTokens: Int = 0,
+        outputTokens: Int = 0,
+        cacheReadTokens: Int = 0,
+        cacheWriteTokens: Int = 0,
+        modelTokens: [String: Int] = [:],
+        projectSessions: [String: Int] = [:]
     ) {
         self.id = id
         self.date = date
@@ -353,6 +367,28 @@ public struct DailyActivityPoint: Codable, Sendable, Equatable, Identifiable {
         self.sessions = max(0, sessions)
         self.tokens = max(0, tokens)
         self.requests = max(0, requests)
+        self.inputTokens = max(0, inputTokens)
+        self.outputTokens = max(0, outputTokens)
+        self.cacheReadTokens = max(0, cacheReadTokens)
+        self.cacheWriteTokens = max(0, cacheWriteTokens)
+
+        var sanitizedModels: [String: Int] = [:]
+        for (model, count) in modelTokens where count > 0 {
+            let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                sanitizedModels[trimmed, default: 0] += count
+            }
+        }
+        self.modelTokens = sanitizedModels
+
+        var sanitizedProjects: [String: Int] = [:]
+        for (path, count) in projectSessions where count > 0 {
+            let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                sanitizedProjects[trimmed, default: 0] += count
+            }
+        }
+        self.projectSessions = sanitizedProjects
     }
 
     public static func dateKey(for date: Date, calendar: Calendar = .current) -> String {

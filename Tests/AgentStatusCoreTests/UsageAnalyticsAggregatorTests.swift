@@ -625,6 +625,153 @@ struct UsageAnalyticsAggregatorTests {
         #expect(stats.mostEditedProjects[2].sessions == 1)
     }
 
+    @Test("Strict windowing enforces monotonic tokens, API cost, models, and projects across 7D < 30D < 180D")
+    func strictWindowingEnforcesMonotonicity() {
+        let calendar = Self.utcCalendar
+        let now = Self.makeUTCDate(year: 2026, month: 12, day: 8)
+        let day0 = calendar.startOfDay(for: now)
+        let day2 = calendar.date(byAdding: .day, value: -2, to: day0)!    // inside 7D
+        let day15 = calendar.date(byAdding: .day, value: -15, to: day0)!  // inside 30D, outside 7D
+        let day90 = calendar.date(byAdding: .day, value: -90, to: day0)!  // inside 180D, outside 30D
+
+        // Massive 78.5B lifetime stats-cache history ($47k+ API value), while last 7D only used 50M tokens (~$15-$50)
+        let claude = ProviderUsageSnapshot(
+            provider: .claude,
+            status: .healthy,
+            source: .liveAPI,
+            localStats: LocalUsageStats(
+                sessionsToday: 2,
+                sessionsLast7Days: 5,
+                totalTokensToday: 20_000_000,
+                totalTokensLast7Days: 50_000_000,
+                inputTokensLast7Days: 2_000_000,
+                outputTokensLast7Days: 500_000,
+                cachedTokensLast7Days: 45_000_000,
+                perModel: [
+                    ModelBreakdown(
+                        id: "claude-opus-5-5",
+                        name: "Claude Opus 5.5",
+                        inputTokens: 1_500_000_000,
+                        outputTokens: 300_000_000,
+                        cachedTokens: 58_200_000_000
+                    ),
+                    ModelBreakdown(
+                        id: "claude-sonnet-4-5",
+                        name: "Claude Sonnet 4.5",
+                        inputTokens: 500_000_000,
+                        outputTokens: 200_000_000,
+                        cachedTokens: 17_800_000_000
+                    )
+                ],
+                dailyActivity: [
+                    // 7D day: only Sonnet on recent-app (50M total)
+                    DailyActivityPoint(
+                        id: DailyActivityPoint.dateKey(for: day2, calendar: calendar),
+                        date: day2,
+                        provider: .claude,
+                        sessions: 5,
+                        tokens: 50_000_000,
+                        requests: 80,
+                        inputTokens: 2_000_000,
+                        outputTokens: 500_000,
+                        cacheReadTokens: 45_000_000,
+                        cacheWriteTokens: 2_500_000,
+                        modelTokens: ["Claude Sonnet 4.5": 50_000_000],
+                        projectSessions: ["/Users/dev/recent-app": 5]
+                    ),
+                    // 30D-only day: Opus on mid-month-repo (300M total)
+                    DailyActivityPoint(
+                        id: DailyActivityPoint.dateKey(for: day15, calendar: calendar),
+                        date: day15,
+                        provider: .claude,
+                        sessions: 12,
+                        tokens: 300_000_000,
+                        requests: 220,
+                        inputTokens: 10_000_000,
+                        outputTokens: 2_000_000,
+                        cacheReadTokens: 270_000_000,
+                        cacheWriteTokens: 18_000_000,
+                        modelTokens: ["Claude Opus 5.5": 300_000_000],
+                        projectSessions: ["/Users/dev/mid-month-repo": 12]
+                    ),
+                    // 180D-only day: old-legacy-repo (2B total)
+                    DailyActivityPoint(
+                        id: DailyActivityPoint.dateKey(for: day90, calendar: calendar),
+                        date: day90,
+                        provider: .claude,
+                        sessions: 40,
+                        tokens: 2_000_000_000,
+                        requests: 900,
+                        inputTokens: 50_000_000,
+                        outputTokens: 10_000_000,
+                        cacheReadTokens: 1_840_000_000,
+                        cacheWriteTokens: 100_000_000,
+                        modelTokens: ["Claude Opus 5.5": 2_000_000_000],
+                        projectSessions: ["/Users/dev/old-legacy-repo": 40]
+                    )
+                ],
+                topProjects: [
+                    ProjectActivityStat(name: "old-legacy-repo", path: "/Users/dev/old-legacy-repo", provider: .claude, sessions: 40, tokens: 60_000_000, lastActiveAt: day90),
+                    ProjectActivityStat(name: "mid-month-repo", path: "/Users/dev/mid-month-repo", provider: .claude, sessions: 12, tokens: 12_000_000, lastActiveAt: day15),
+                    ProjectActivityStat(name: "recent-app", path: "/Users/dev/recent-app", provider: .claude, sessions: 5, tokens: 2_500_000, lastActiveAt: day2)
+                ],
+                cacheWriteTokensLast7Days: 2_500_000,
+                totalInputTokensAllTime: 2_000_000_000,
+                totalOutputTokensAllTime: 500_000_000,
+                totalCacheReadTokensAllTime: 70_000_000_000,
+                totalCacheWriteTokensAllTime: 6_000_000_000,
+                totalSessionsAllTime: 900
+            ),
+            fetchedAt: now
+        )
+
+        let stats7 = UsageAnalyticsAggregator.aggregate(
+            snapshots: [claude],
+            timeRange: .sevenDays,
+            providerFilter: .claude,
+            now: now,
+            calendar: calendar
+        )
+        let stats30 = UsageAnalyticsAggregator.aggregate(
+            snapshots: [claude],
+            timeRange: .thirtyDays,
+            providerFilter: .claude,
+            now: now,
+            calendar: calendar
+        )
+        let stats180 = UsageAnalyticsAggregator.aggregate(
+            snapshots: [claude],
+            timeRange: .oneEightyDays,
+            providerFilter: .claude,
+            now: now,
+            calendar: calendar
+        )
+
+        // 1. Strictly monotonic token totals: 7D (50M) < 30D (350M) < 180D (78.5B)
+        #expect(stats7.totalTokens == 50_000_000)
+        #expect(stats30.totalTokens == 350_000_000)
+        #expect(stats180.totalTokens == 78_500_000_000)
+        #expect(stats7.totalTokens < stats30.totalTokens)
+        #expect(stats30.totalTokens < stats180.totalTokens)
+
+        // 2. Strictly monotonic API costs — lifetime $47k+ NEVER leaks into 7D or 30D!
+        #expect(stats7.estimatedAPICostUSD < 100.0)
+        #expect(stats7.estimatedAPICostUSD < stats30.estimatedAPICostUSD)
+        #expect(stats30.estimatedAPICostUSD < stats180.estimatedAPICostUSD)
+        #expect(stats180.estimatedAPICostUSD > 10_000.0)
+
+        // 3. Strictly windowed models: 7D only shows Sonnet summing to 50M (never 78B!)
+        #expect(stats7.mostUsedModels.map(\.name) == ["Claude Sonnet 4.5"])
+        #expect(stats7.mostUsedModels.compactMap(\.totalTokens).reduce(0, +) == 50_000_000)
+        #expect(stats30.mostUsedModels.compactMap(\.totalTokens).reduce(0, +) == 350_000_000)
+        #expect(stats180.mostUsedModels.compactMap(\.totalTokens).reduce(0, +) == 78_500_000_000)
+
+        // 4. Strictly windowed projects: 7D only shows recent-app, 30D shows mid-month-repo & recent-app, 180D includes old-legacy-repo
+        #expect(stats7.mostEditedProjects.map(\.name) == ["recent-app"])
+        #expect(stats30.mostEditedProjects.map(\.name) == ["mid-month-repo", "recent-app"])
+        #expect(stats180.mostEditedProjects.map(\.name) == ["old-legacy-repo", "mid-month-repo", "recent-app"])
+    }
+
     @Test("Current streak continues from yesterday when today has no activity yet")
     func currentStreakCountsFromYesterday() {
         let calendar = Self.utcCalendar
