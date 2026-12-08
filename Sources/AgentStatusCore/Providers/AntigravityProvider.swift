@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 
 /// Live CLI (`agy usage --json` with legacy `agy -p "/usage" --output-format json` fallback)
 /// and local brain session/transcript usage provider for Google Antigravity (AGY).
@@ -15,9 +16,8 @@ public final class AntigravityProvider: UsageProvider {
     private let bootMetadataCache = BootMetadataCache()
 
     private static let maxBrainDirectories = 300
-    private static let maxTranscriptFilesToParse = 100
+    private static let maxTranscriptFilesToParse = 300
     private static let maxTranscriptHeadBytes = 16_384
-    private static let maxTranscriptTailBytes = 65_536
     private static let maxBootLogTailBytes = 131_072
     private static let maxTopProjects = 10
     private static let historyLookbackDays: TimeInterval = 180 * 86_400
@@ -175,13 +175,14 @@ public final class AntigravityProvider: UsageProvider {
             return .failed(reason: "Failed to run agy CLI: \(error.localizedDescription)", shouldTryLegacyFallback: false)
         }
 
+        // Parse first: agy logs a transient "not logged into Antigravity" on every startup before OAuth loads.
+        if let parsed = Self.parseUsageJSON(data: output.stdout), !parsed.buckets.isEmpty {
+            return .parsed(parsed)
+        }
+
         let combinedText = "\(output.stderrString)\n\(output.stdoutString)"
         if Self.looksUnauthenticated(combinedText) {
             return .unauthenticated(ProviderID.antigravity.signInHint)
-        }
-
-        if let parsed = Self.parseUsageJSON(data: output.stdout), !parsed.buckets.isEmpty {
-            return .parsed(parsed)
         }
 
         if output.exitCode != 0 {
@@ -256,7 +257,7 @@ public final class AntigravityProvider: UsageProvider {
             )
         }
 
-        let headlineUsed = primaryWindow?.usedPercent ?? secondaryWindow?.usedPercent
+        let headlineUsed = ProviderUsageSnapshot.mostConstrainedPercent(primaryWindow, secondaryWindow)
         let limitReached = (primaryWindow?.isLimitReached ?? false) || (secondaryWindow?.isLimitReached ?? false)
         let status = ProviderStatus.classify(usedPercent: headlineUsed, isLimitReached: limitReached)
 
@@ -965,18 +966,34 @@ public final class AntigravityProvider: UsageProvider {
             .appendingPathComponent("settings.json", isDirectory: false)
         let hasCLISettings = fileSystem.fileExists(at: settingsURL)
 
-        let brainDir = homeDirectory
-            .appendingPathComponent(".gemini", isDirectory: true)
-            .appendingPathComponent("antigravity", isDirectory: true)
-            .appendingPathComponent("brain", isDirectory: true)
+        // Desktop app and `agy` CLI keep separate (disjoint) conversation stores.
+        let geminiDir = homeDirectory.appendingPathComponent(".gemini", isDirectory: true)
+        let brainDirs = ["antigravity", "antigravity-cli"].map {
+            geminiDir
+                .appendingPathComponent($0, isDirectory: true)
+                .appendingPathComponent("brain", isDirectory: true)
+        }
 
         let sevenDaysAgo = now.addingTimeInterval(-7 * 86_400)
         let historyCutoff = now.addingTimeInterval(-Self.historyLookbackDays)
-        let recentDirs = fileSystem.listDirectories(
-            under: brainDir,
-            modifiedSince: historyCutoff,
-            maxDirectories: Self.maxBrainDirectories
-        )
+        let recentDirs = brainDirs
+            .flatMap {
+                fileSystem.listDirectories(
+                    under: $0,
+                    modifiedSince: historyCutoff,
+                    maxDirectories: Self.maxBrainDirectories
+                )
+            }
+            .map { ($0, fileSystem.modificationDate(at: $0) ?? .distantPast) }
+            .sorted { $0.1 > $1.1 }
+            .prefix(Self.maxBrainDirectories)
+            .map(\.0)
+
+        // Conversation IDs are UUIDs, disjoint across the two stores, so one merged map is safe.
+        let workspaceByConversation = brainDirs.reduce(into: [String: String]()) { map, brain in
+            let db = brain.deletingLastPathComponent().appendingPathComponent("conversation_summaries.db")
+            map.merge(Self.loadWorkspaceURIs(databaseURL: db)) { current, _ in current }
+        }
 
         guard !recentDirs.isEmpty else {
             return LocalInspection(stats: nil, hasCLISettings: hasCLISettings)
@@ -1042,7 +1059,8 @@ public final class AntigravityProvider: UsageProvider {
             dailyBuckets[sessionDayKey] = sessionDayBucket
 
             var conversationTokens = 0
-            var detectedProjectPath: String?
+            var detectedProjectPath = workspaceByConversation[convDir.lastPathComponent]
+                .flatMap { Self.normalizeProjectPath($0, homeDirectory: homeDirectory) }
             var recordedTranscriptHours = false
             var sessionDuration: TimeInterval?
 
@@ -1054,16 +1072,13 @@ public final class AntigravityProvider: UsageProvider {
                 let headSlice = rawData.count > Self.maxTranscriptHeadBytes
                     ? rawData.prefix(Self.maxTranscriptHeadBytes)
                     : rawData
-                detectedProjectPath = Self.extractProjectPath(from: headSlice, homeDirectory: homeDirectory)
-                let headEarliestTimestamp = rawData.count > Self.maxTranscriptTailBytes
-                    ? Self.extractEarliestTimestamp(from: headSlice)
-                    : nil
+                if detectedProjectPath == nil {
+                    detectedProjectPath = Self.extractProjectPath(from: headSlice, homeDirectory: homeDirectory)
+                }
 
-                let tailSlice = rawData.count > Self.maxTranscriptTailBytes
-                    ? rawData.suffix(Self.maxTranscriptTailBytes)
-                    : rawData
+                // Whole file: token-bearing steps are spread throughout, and real transcripts run to several MB.
                 let parsed = Self.parseTranscriptTokens(
-                    data: tailSlice,
+                    data: rawData,
                     fallbackDate: activityDate,
                     now: now,
                     sevenDaysAgo: sevenDaysAgo,
@@ -1082,8 +1097,7 @@ public final class AntigravityProvider: UsageProvider {
                 cacheWriteTokensAllTime += parsed.cacheWriteTokensAllTime
                 conversationTokens = parsed.totalTokens
 
-                let earliestExplicit = [headEarliestTimestamp, parsed.earliestExplicitTimestamp].compactMap { $0 }.min()
-                if let earliest = earliestExplicit, let latest = parsed.latestExplicitTimestamp {
+                if let earliest = parsed.earliestExplicitTimestamp, let latest = parsed.latestExplicitTimestamp {
                     let span = latest.timeIntervalSince(earliest)
                     if span > 0 && span <= Self.maxPlausibleSessionSeconds {
                         sessionDuration = span
@@ -1289,25 +1303,6 @@ public final class AntigravityProvider: UsageProvider {
         var dailyDates: [String: Date] = [:]
     }
 
-    private static func extractEarliestTimestamp(from headData: Data) -> Date? {
-        let text = String(decoding: headData, as: UTF8.self)
-        var earliest: Date?
-        for rawLine in text.split(whereSeparator: \.isNewline) {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed.hasPrefix("{"),
-                  let obj = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8)) as? [String: Any],
-                  let ts = parseSanitizedDate(obj["timestamp"] ?? obj["created_at"]) else {
-                continue
-            }
-            if let current = earliest {
-                if ts < current { earliest = ts }
-            } else {
-                earliest = ts
-            }
-        }
-        return earliest
-    }
-
     private static func parseTranscriptTokens(
         data: Data,
         fallbackDate: Date,
@@ -1363,14 +1358,18 @@ public final class AntigravityProvider: UsageProvider {
             // Count turn/request activity for assistant or user/model turns
             let role = (obj["role"] as? String)?.lowercased()
             let lineType = (obj["type"] as? String)?.lowercased()
-            if role == "assistant" || role == "model" || lineType == "assistant" || lineType == "model_response" {
+            if role == "assistant" || role == "model" || lineType == "assistant" || lineType == "model_response"
+                || lineType == "planner_response" {
                 result.dailyRequests[dayKey, default: 0] += 1
             }
 
             let messageDict = obj["message"] as? [String: Any]
+            // Real Antigravity transcripts put token counts flat on the step (`input_tokens`, `cache_read_tokens`, ...).
+            let hasFlatTokens = obj["input_tokens"] != nil || obj["output_tokens"] != nil
             let usageDict = (obj["usage"] as? [String: Any])
                 ?? (messageDict?["usage"] as? [String: Any])
                 ?? (obj["token_usage"] as? [String: Any])
+                ?? (hasFlatTokens ? obj : nil)
 
             guard let usageDict else { continue }
 
@@ -1386,6 +1385,7 @@ public final class AntigravityProvider: UsageProvider {
             ) ?? 0)
             let cached = max(0, intValue(
                 usageDict["cached_tokens"]
+                    ?? usageDict["cache_read_tokens"]
                     ?? usageDict["cache_read_input_tokens"]
                     ?? usageDict["cachedInputTokens"]
             ) ?? 0)
@@ -1448,6 +1448,29 @@ public final class AntigravityProvider: UsageProvider {
     }
 
     // MARK: - Bounded Project Path Attribution
+
+    /// `conversation_id -> first workspace URI` from Antigravity's `conversation_summaries.db`.
+    /// Transcripts carry no workspace path, so this is the authoritative source.
+    static func loadWorkspaceURIs(databaseURL: URL) -> [String: String] {
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard sqlite3_open_v2(databaseURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return [:] }
+
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        let sql = "SELECT conversation_id, workspace_uris FROM conversation_summaries"
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [:] }
+
+        var map: [String: String] = [:]
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let idText = sqlite3_column_text(statement, 0),
+                  let urisText = sqlite3_column_text(statement, 1),
+                  let uris = try? JSONSerialization.jsonObject(with: Data(String(cString: urisText).utf8)) as? [String],
+                  let first = uris.first else { continue }
+            map[String(cString: idText)] = first
+        }
+        return map
+    }
 
     private static func extractProjectPath(from headData: Data, homeDirectory: URL) -> String? {
         let text = String(decoding: headData, as: UTF8.self)

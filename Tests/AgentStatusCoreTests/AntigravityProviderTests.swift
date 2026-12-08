@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import AgentStatusCore
 
@@ -1268,5 +1269,96 @@ struct AntigravityProviderTests {
 
         let snapshot = await provider.fetchSnapshot(now: fixedNow)
         #expect(snapshot.planName == "AI Ultra")
+    }
+
+    @Test("Counts real flat transcript tokens across desktop and CLI brains, including >64KB transcripts")
+    func countsRealFlatTranscriptTokensAcrossBothBrains() async {
+        // Shape copied from real ~/.gemini/antigravity{,-cli}/brain/*/.system_generated/logs/transcript.jsonl:
+        // token fields are flat on PLANNER_RESPONSE steps, not nested under `usage`.
+        let desktopRoot = "/Users/tester/.gemini/antigravity/brain"
+        let cliRoot = "/Users/tester/.gemini/antigravity-cli/brain"
+        let desktopConv = "\(desktopRoot)/desk-1"
+        let cliConv = "\(cliRoot)/cli-1"
+        let padding = String(repeating: "x", count: 70_000)
+
+        let desktopTranscript = """
+        {"step_index":0,"type":"USER_INPUT","created_at":"2026-12-08T14:00:00Z","content":"hi"}
+        {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-08T14:00:05Z","model":"gemini-4-neon-high","input_tokens":1000,"cache_read_tokens":0,"output_tokens":100}
+        {"step_index":2,"source":"MODEL","type":"GENERIC","created_at":"2026-12-08T14:00:06Z","content":"\(padding)"}
+        {"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-08T14:00:10Z","model":"gemini-4-neon-high","input_tokens":200,"cache_read_tokens":1000,"output_tokens":50}
+        """
+        let cliTranscript = """
+        {"step_index":0,"type":"USER_INPUT","created_at":"2026-12-08T14:30:00Z","content":"hey"}
+        {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-08T14:30:05Z","model":"gemini-4-hydrogen-high","input_tokens":300,"cache_read_tokens":0,"output_tokens":30}
+        """
+
+        let fs = InMemoryFileSystem(
+            homeDirectory: home,
+            entries: [
+                desktopRoot: .init(data: Data(), modifiedAt: fixedNow, isDirectory: true, isExecutable: false),
+                cliRoot: .init(data: Data(), modifiedAt: fixedNow, isDirectory: true, isExecutable: false),
+                desktopConv: .init(data: Data(), modifiedAt: fixedNow.addingTimeInterval(-3_600), isDirectory: true, isExecutable: false),
+                cliConv: .init(data: Data(), modifiedAt: fixedNow.addingTimeInterval(-1_800), isDirectory: true, isExecutable: false),
+                "\(desktopConv)/.system_generated/logs/transcript.jsonl": .init(data: Data(desktopTranscript.utf8), modifiedAt: fixedNow.addingTimeInterval(-3_590), isDirectory: false, isExecutable: false),
+                "\(cliConv)/.system_generated/logs/transcript.jsonl": .init(data: Data(cliTranscript.utf8), modifiedAt: fixedNow.addingTimeInterval(-1_795), isDirectory: false, isExecutable: false)
+            ]
+        )
+        let provider = AntigravityProvider(
+            processRunner: MockProcessRunner { _, _, _ in ProcessOutput(stdout: Data(), exitCode: 1) },
+            fileSystem: fs,
+            cliResolver: CLIPathResolver(fileSystem: fs, environmentPATH: ""),
+            homeDirectory: home
+        )
+
+        let stats = await provider.fetchSnapshot(now: fixedNow).localStats
+        // 1100 + 1250 (desktop, first line sits before the 64KB tail) + 330 (CLI)
+        #expect(stats?.totalTokensLast7Days == 2_680)
+        #expect(stats?.inputTokensLast7Days == 1_500)
+        #expect(stats?.outputTokensLast7Days == 180)
+        #expect(stats?.cachedTokensLast7Days == 1_000)
+        #expect(stats?.sessionsLast7Days == 2)
+        #expect(stats?.perModel.first?.name == "gemini-4-neon-high")
+        #expect(stats?.perModel.first?.requestCount == 2)
+        #expect(stats?.dailyActivity.reduce(0) { $0 + $1.requests } == 3)
+    }
+
+    @Test("Reads conversation workspaces from conversation_summaries.db")
+    func readsWorkspaceURIsFromSummariesDatabase() throws {
+        let dbURL = FileManager.default.temporaryDirectory.appendingPathComponent("agy-\(UUID().uuidString).db")
+        defer { try? FileManager.default.removeItem(at: dbURL) }
+        var db: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &db) == SQLITE_OK)
+        let sql = """
+        CREATE TABLE conversation_summaries (conversation_id text, workspace_uris text NOT NULL);
+        INSERT INTO conversation_summaries VALUES ('a', '["file:///Users/tester/Documents/My%20App"]');
+        INSERT INTO conversation_summaries VALUES ('b', '');
+        """
+        #expect(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(db)
+
+        let map = AntigravityProvider.loadWorkspaceURIs(databaseURL: dbURL)
+        #expect(map == ["a": "file:///Users/tester/Documents/My%20App"])
+        #expect(AntigravityProvider.loadWorkspaceURIs(databaseURL: URL(fileURLWithPath: "/nonexistent.db")).isEmpty)
+    }
+
+    @Test("Valid usage JSON wins over transient 'not logged in' log chatter on stderr")
+    func validJSONWinsOverTransientAuthChatter() async {
+        // Real agy startup logs this before OAuth finishes loading, then authenticates fine.
+        let stderr = "W1208 cache.go:269] Cache(userInfo): Singleflight refresh failed: error getting token source: You are not logged into Antigravity."
+        let json = #"{"groups":[{"name":"Gemini Models","buckets":[{"id":"g-5h","window":"5h","remaining_fraction":0.75}]}]}"#
+        let fs = makeFSWithAgy()
+        let runner = MockProcessRunner { _, _, _ in
+            ProcessOutput(stdout: Data(json.utf8), stderr: Data(stderr.utf8), exitCode: 0)
+        }
+        let provider = AntigravityProvider(
+            processRunner: runner,
+            fileSystem: fs,
+            cliResolver: CLIPathResolver(fileSystem: fs, environmentPATH: ""),
+            homeDirectory: home
+        )
+
+        let snapshot = await provider.fetchSnapshot(now: fixedNow)
+        #expect(snapshot.source == .liveCLI)
+        #expect(abs((snapshot.primaryWindow?.usedPercent ?? -1) - 25.0) < 0.001)
     }
 }

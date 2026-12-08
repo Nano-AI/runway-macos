@@ -219,7 +219,7 @@ public final class CodexProvider: UsageProvider {
             )
         }
 
-        let headline = primaryWindow?.usedPercent ?? secondaryWindow?.usedPercent
+        let headline = ProviderUsageSnapshot.mostConstrainedPercent(primaryWindow, secondaryWindow)
         let status = ProviderStatus.classify(usedPercent: headline, isLimitReached: overallLimitReached)
         let extraCredits = response.credits.map(Self.mapCredits)
 
@@ -250,7 +250,7 @@ public final class CodexProvider: UsageProvider {
     ) -> ProviderUsageSnapshot {
         let localWindows = buildLocalRateLimitWindows(from: localScan.latestRateLimit, now: now)
         let hasLocalData = localScan.stats != nil || localWindows.primary != nil || localWindows.secondary != nil
-        let headline = localWindows.primary?.usedPercent ?? localWindows.secondary?.usedPercent
+        let headline = ProviderUsageSnapshot.mostConstrainedPercent(localWindows.primary, localWindows.secondary)
         let status: ProviderStatus = headline != nil
             ? ProviderStatus.classify(usedPercent: headline, isLimitReached: localWindows.isLimitReached)
             : .healthy
@@ -289,7 +289,7 @@ public final class CodexProvider: UsageProvider {
             return nil
         }
 
-        let headline = windows.primary?.usedPercent ?? windows.secondary?.usedPercent
+        let headline = ProviderUsageSnapshot.mostConstrainedPercent(windows.primary, windows.secondary)
         let status = ProviderStatus.classify(usedPercent: headline, isLimitReached: windows.isLimitReached)
 
         return ProviderUsageSnapshot(
@@ -711,6 +711,7 @@ public final class CodexProvider: UsageProvider {
                     requestCount: acc.requestCount
                 )
             }
+            .filter { ($0.totalTokens ?? 0) > 0 } // zero-usage sessions otherwise surface as a "Codex · 0 tok" row
             .sorted { lhs, rhs in
                 let lhsTotal = lhs.totalTokens ?? 0
                 let rhsTotal = rhs.totalTokens ?? 0

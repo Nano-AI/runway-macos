@@ -406,7 +406,7 @@ public final class ClaudeProvider: UsageProvider, Sendable {
             )
         }
 
-        let headlineUsed = primaryWindow?.usedPercent ?? secondaryWindow?.usedPercent
+        let headlineUsed = ProviderUsageSnapshot.mostConstrainedPercent(primaryWindow, secondaryWindow)
         let limitReached = (primaryWindow?.isLimitReached ?? false) || (secondaryWindow?.isLimitReached ?? false)
         let status = ProviderStatus.classify(usedPercent: headlineUsed, isLimitReached: limitReached)
 

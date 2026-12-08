@@ -775,9 +775,17 @@ public struct ProviderUsageSnapshot: Codable, Sendable, Equatable, Identifiable 
         self.statusMessage = statusMessage
     }
 
-    /// Primary window used %, falling back to secondary if primary is absent.
+    /// Used % of the most constrained window: the limit you hit first (e.g. weekly 92% beats 5h 55%).
     public var headlineUsedPercent: Double? {
-        primaryWindow?.usedPercent ?? secondaryWindow?.usedPercent
+        Self.mostConstrainedPercent(primaryWindow, secondaryWindow)
+    }
+
+    public var isAnyLimitReached: Bool {
+        (primaryWindow?.isLimitReached ?? false) || (secondaryWindow?.isLimitReached ?? false)
+    }
+
+    public static func mostConstrainedPercent(_ windows: UsageWindow?...) -> Double? {
+        windows.compactMap { $0?.usedPercent }.max()
     }
 
     public var headlineRemainingPercent: Double? {

@@ -335,3 +335,20 @@ private struct InMemoryExecutableFS: FileSystemReading {
     func isExecutableFile(at url: URL) -> Bool { executables.contains(url.path) }
     func modificationDate(at url: URL) -> Date? { nil }
 }
+
+@Test("Headline reports the most constrained window, not just the 5-hour one")
+func headlineUsesMostConstrainedWindow() {
+    let fiveHour = UsageWindow(id: "5h", label: "5-Hour Session", usedPercent: 55)
+    let weekly = UsageWindow(id: "7d", label: "7-Day Weekly", usedPercent: 92, isLimitReached: false)
+    let snapshot = ProviderUsageSnapshot(
+        provider: .antigravity,
+        status: .healthy,
+        source: .liveCLI,
+        primaryWindow: fiveHour,
+        secondaryWindow: weekly,
+        fetchedAt: Date()
+    )
+    #expect(snapshot.headlineUsedPercent == 92)
+    #expect(ProviderUsageSnapshot.mostConstrainedPercent(nil, fiveHour) == 55)
+    #expect(ProviderUsageSnapshot.mostConstrainedPercent(nil, nil) == nil)
+}
