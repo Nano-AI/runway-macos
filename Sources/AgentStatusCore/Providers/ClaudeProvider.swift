@@ -672,6 +672,10 @@ public final class ClaudeProvider: UsageProvider, Sendable {
                 jsonl: jsonl.hourlyActivity,
                 cache: cache.hourlyActivity
             )
+            let mergedModels = Self.mergeModelBreakdowns(
+                jsonl: jsonl.perModel,
+                cache: cache.perModel
+            )
             let mergedLongestSession = [jsonl.longestSessionSeconds, cache.longestSessionSeconds]
                 .compactMap { $0 }
                 .max()
@@ -684,7 +688,7 @@ public final class ClaudeProvider: UsageProvider, Sendable {
                 outputTokensLast7Days: useJSONLTokens ? jsonl.outputTokensLast7Days : cache.outputTokensLast7Days,
                 cachedTokensLast7Days: useJSONLTokens ? jsonl.cachedTokensLast7Days : cache.cachedTokensLast7Days,
                 lastActivityAt: [jsonl.lastActivityAt, cache.lastActivityAt].compactMap { $0 }.max(),
-                perModel: !jsonl.perModel.isEmpty ? jsonl.perModel : cache.perModel,
+                perModel: mergedModels,
                 dailyActivity: mergedDaily,
                 topProjects: jsonl.topProjects,
                 cacheWriteTokensLast7Days: useJSONLTokens ? jsonl.cacheWriteTokensLast7Days : cache.cacheWriteTokensLast7Days,
@@ -716,6 +720,43 @@ public final class ClaudeProvider: UsageProvider, Sendable {
         case let (.some(a), .none): a
         case let (.none, .some(b)): b
         case (.none, .none): nil
+        }
+    }
+
+    private static func mergeModelBreakdowns(
+        jsonl: [ModelBreakdown],
+        cache: [ModelBreakdown]
+    ) -> [ModelBreakdown] {
+        var merged: [String: ModelBreakdown] = [:]
+        for model in cache {
+            let key = model.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty else { continue }
+            merged[key] = model
+        }
+        for model in jsonl {
+            let key = model.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty else { continue }
+            if let existing = merged[key] {
+                merged[key] = ModelBreakdown(
+                    id: existing.id,
+                    name: existing.name,
+                    usedPercent: existing.usedPercent ?? model.usedPercent,
+                    resetsAt: existing.resetsAt ?? model.resetsAt,
+                    inputTokens: maxOptional(existing.inputTokens, model.inputTokens),
+                    outputTokens: maxOptional(existing.outputTokens, model.outputTokens),
+                    cachedTokens: maxOptional(existing.cachedTokens, model.cachedTokens),
+                    reasoningTokens: maxOptional(existing.reasoningTokens, model.reasoningTokens),
+                    requestCount: maxOptional(existing.requestCount, model.requestCount)
+                )
+            } else {
+                merged[key] = model
+            }
+        }
+        return merged.values.sorted { lhs, rhs in
+            let lTotal = lhs.totalTokens ?? 0
+            let rTotal = rhs.totalTokens ?? 0
+            if lTotal != rTotal { return lTotal > rTotal }
+            return lhs.id < rhs.id
         }
     }
 
@@ -802,7 +843,7 @@ public final class ClaudeProvider: UsageProvider, Sendable {
                 var acc = dailyMap[canonicalKey] ?? CacheDayAccumulator(date: parsedDay)
                 acc.sessions += entry.resolvedSessions
                 acc.tokens += entry.resolvedTokens
-                acc.requests += entry.resolvedMessages
+                acc.requests += entry.resolvedRequests
                 dailyMap[canonicalKey] = acc
                 latestDailyDate = maxDate(latestDailyDate, parsedDay)
             }
@@ -992,6 +1033,8 @@ public final class ClaudeProvider: UsageProvider, Sendable {
         var modelTotals: [String: ModelAccumulator] = [:]
         var dailyBuckets: [String: DayBucket] = [:]
         var projectTotals: [String: ProjectAccumulator] = [:]
+        var scannedProjectFolders: Set<String> = []
+        var discoveredCwdByFolder: [String: String] = [:]
         var foundAnyEntry = false
 
         for fileURL in files {
@@ -1000,6 +1043,11 @@ public final class ClaudeProvider: UsageProvider, Sendable {
             }
             let fileFallbackDate = fileSystem.modificationDate(at: fileURL)
             let defaultSessionKey = fileURL.standardizedFileURL.path
+            let isSubagentFile = defaultSessionKey.contains("/subagents/")
+            let projectFolderName = Self.projectFolderName(from: fileURL, projectsRoot: projectsDirectory)
+            if let projectFolderName {
+                scannedProjectFolders.insert(projectFolderName)
+            }
             let folderProject = Self.decodeProjectFolder(
                 from: fileURL,
                 projectsRoot: projectsDirectory,
@@ -1089,6 +1137,10 @@ public final class ClaudeProvider: UsageProvider, Sendable {
                 }
             }
 
+            if let projectFolderName, let discoveredFileCwd, discoveredCwdByFolder[projectFolderName] == nil {
+                discoveredCwdByFolder[projectFolderName] = discoveredFileCwd
+            }
+
             if let first = fileFirstTimestamp, let last = fileLastTimestamp {
                 let span = last.timeIntervalSince(first)
                 if span > 0 && span <= 90 * 86_400 {
@@ -1149,7 +1201,8 @@ public final class ClaudeProvider: UsageProvider, Sendable {
                 acc.requestCount += 1
                 modelTotals[item.modelID] = acc
 
-                // Project activity attribution across full scanned 180d history
+                // Project activity attribution: track non-cached coding tokens (input + output)
+                // and only top-level sessions (never inflating session count from /subagents/ files).
                 let resolvedProject: (name: String, path: String)?
                 if let cwd = item.projectCwd ?? discoveredFileCwd {
                     let name = URL(fileURLWithPath: cwd).lastPathComponent
@@ -1158,14 +1211,18 @@ public final class ClaudeProvider: UsageProvider, Sendable {
                     resolvedProject = folderProject
                 }
 
-                if let resolvedProject, !resolvedProject.name.isEmpty {
+                if let resolvedProject,
+                   !resolvedProject.name.isEmpty,
+                   !Self.isGenericRootProject(path: resolvedProject.path, homeDirectory: homeDirectory) {
                     let key = (resolvedProject.path.isEmpty ? resolvedProject.name : resolvedProject.path).lowercased()
                     var proj = projectTotals[key] ?? ProjectAccumulator(
                         name: resolvedProject.name,
                         path: resolvedProject.path
                     )
-                    proj.sessions.insert(item.sessionKey)
-                    proj.tokens += item.totalTokens
+                    if !isSubagentFile {
+                        proj.sessions.insert(item.sessionKey)
+                    }
+                    proj.tokens += item.inputTokens + item.outputTokens
                     if let timestamp = item.timestamp {
                         proj.lastActiveAt = maxDate(proj.lastActiveAt, timestamp)
                     }
@@ -1174,7 +1231,80 @@ public final class ClaudeProvider: UsageProvider, Sendable {
             }
         }
 
-        guard foundAnyEntry else { return nil }
+        // Fast directory-level scan across ALL project directories under ~/.claude/projects/
+        // so projects outside the newest 200 JSONL files are still accurately counted by top-level sessions.
+        let projectDirs = fileSystem.listDirectories(
+            under: projectsDirectory,
+            modifiedSince: nil,
+            maxDirectories: 300
+        )
+        var mergedProjects: [String: (name: String, path: String, sessions: Int, tokens: Int, lastActiveAt: Date?)] = [:]
+        for (key, acc) in projectTotals {
+            mergedProjects[key] = (
+                name: acc.name,
+                path: acc.path,
+                sessions: acc.sessions.count,
+                tokens: acc.tokens,
+                lastActiveAt: acc.lastActiveAt
+            )
+        }
+
+        for dir in projectDirs {
+            let folderName = dir.lastPathComponent
+            let dirFiles = fileSystem.listFiles(
+                under: dir,
+                matchingExtension: "jsonl",
+                modifiedSince: oneEightyDaysAgo,
+                maxFiles: 500
+            )
+            let dirStandardPath = dir.standardizedFileURL.path
+            let topLevelFiles = dirFiles.filter {
+                $0.deletingLastPathComponent().standardizedFileURL.path == dirStandardPath
+            }
+            guard let newestTopFile = topLevelFiles.first else { continue }
+
+            let resolvedProject: (name: String, path: String)?
+            if let cachedCwd = discoveredCwdByFolder[folderName] {
+                let name = URL(fileURLWithPath: cachedCwd).lastPathComponent
+                resolvedProject = (name.isEmpty ? cachedCwd : name, cachedCwd)
+            } else if !scannedProjectFolders.contains(folderName),
+                      let sniffedCwd = sniffCwd(from: newestTopFile, decoder: decoder) {
+                let name = URL(fileURLWithPath: sniffedCwd).lastPathComponent
+                resolvedProject = (name.isEmpty ? sniffedCwd : name, sniffedCwd)
+            } else {
+                resolvedProject = Self.decodeProjectFolder(
+                    from: newestTopFile,
+                    projectsRoot: projectsDirectory,
+                    homeDirectory: homeDirectory
+                )
+            }
+
+            guard let resolvedProject,
+                  !resolvedProject.name.isEmpty,
+                  !Self.isGenericRootProject(path: resolvedProject.path, homeDirectory: homeDirectory) else {
+                continue
+            }
+
+            let key = (resolvedProject.path.isEmpty ? resolvedProject.name : resolvedProject.path).lowercased()
+            let newestModDate = fileSystem.modificationDate(at: newestTopFile)
+            if var existing = mergedProjects[key] {
+                existing.sessions = max(existing.sessions, topLevelFiles.count)
+                if let newestModDate {
+                    existing.lastActiveAt = maxDate(existing.lastActiveAt, newestModDate)
+                }
+                mergedProjects[key] = existing
+            } else {
+                mergedProjects[key] = (
+                    name: resolvedProject.name,
+                    path: resolvedProject.path,
+                    sessions: topLevelFiles.count,
+                    tokens: 0,
+                    lastActiveAt: newestModDate
+                )
+            }
+        }
+
+        guard foundAnyEntry || !mergedProjects.isEmpty else { return nil }
 
         let perModel = modelTotals
             .map { modelID, acc in
@@ -1210,20 +1340,21 @@ public final class ClaudeProvider: UsageProvider, Sendable {
             }
             .sorted { $0.id < $1.id }
 
-        let topProjects = projectTotals.values
+        let topProjects = mergedProjects.values
+            .filter { $0.sessions > 0 || $0.tokens > 0 }
             .map { proj in
                 ProjectActivityStat(
                     name: proj.name,
                     path: proj.path,
                     provider: .claude,
-                    sessions: proj.sessions.count,
+                    sessions: proj.sessions,
                     tokens: proj.tokens,
                     lastActiveAt: proj.lastActiveAt
                 )
             }
             .sorted { lhs, rhs in
-                if lhs.tokens != rhs.tokens { return lhs.tokens > rhs.tokens }
                 if lhs.sessions != rhs.sessions { return lhs.sessions > rhs.sessions }
+                if lhs.tokens != rhs.tokens { return lhs.tokens > rhs.tokens }
                 let ld = lhs.lastActiveAt ?? .distantPast
                 let rd = rhs.lastActiveAt ?? .distantPast
                 if ld != rd { return ld > rd }
@@ -1264,6 +1395,59 @@ public final class ClaudeProvider: UsageProvider, Sendable {
             trimmed.removeLast()
         }
         return trimmed
+    }
+
+    private static func projectFolderName(from fileURL: URL, projectsRoot: URL) -> String? {
+        let rootPath = projectsRoot.standardizedFileURL.path
+        let filePath = fileURL.standardizedFileURL.path
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        guard filePath.hasPrefix(prefix) else { return nil }
+        let relative = filePath.dropFirst(prefix.count)
+        guard let firstComponent = relative.split(separator: "/").first else { return nil }
+        let folderName = String(firstComponent)
+        guard !folderName.isEmpty, !folderName.hasSuffix(".jsonl") else { return nil }
+        return folderName
+    }
+
+    private static func isGenericRootProject(path: String, homeDirectory: URL) -> Bool {
+        let normalized = (normalizeProjectPath(path) ?? path).lowercased()
+        guard !normalized.isEmpty else { return true }
+        let home = (normalizeProjectPath(homeDirectory.standardizedFileURL.path) ?? homeDirectory.standardizedFileURL.path).lowercased()
+        let blocked: Set<String> = [
+            "/",
+            "/tmp",
+            "/private/tmp",
+            "/var",
+            "/users",
+            home,
+            "\(home)/documents",
+            "\(home)/desktop",
+            "\(home)/downloads",
+            "\(home)/.claude"
+        ]
+        return blocked.contains(normalized)
+    }
+
+    private func sniffCwd(from fileURL: URL, decoder: JSONDecoder) -> String? {
+        guard let data = try? fileSystem.readData(at: fileURL), !data.isEmpty else {
+            return nil
+        }
+        let slice = data.count > 16_384 ? data.prefix(16_384) : data[...]
+        let text = String(decoding: slice, as: UTF8.self)
+        var inspected = 0
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            inspected += 1
+            if inspected > 32 { break }
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.first == "{",
+                  let lineData = trimmed.data(using: .utf8),
+                  let entry = try? decoder.decode(ClaudeJSONLLine.self, from: lineData),
+                  let cwd = Self.normalizeProjectPath(entry.cwd) else {
+                continue
+            }
+            return cwd
+        }
+        return nil
     }
 
     private static func decodeProjectFolder(
@@ -1777,12 +1961,16 @@ private extension ClaudeProvider {
         let sessionCount: Int?
         let sessions: Int?
         let messageCount: Int?
+        let toolCallCount: Int?
         let totalTokens: Int?
         let tokens: Int?
 
         var resolvedSessions: Int { max(0, sessionCount ?? sessions ?? 0) }
         var resolvedTokens: Int { max(0, totalTokens ?? tokens ?? 0) }
-        var resolvedMessages: Int { max(0, messageCount ?? 0) }
+        var resolvedRequests: Int {
+            let msgs = max(0, messageCount ?? 0)
+            return msgs > 0 ? msgs : max(0, toolCallCount ?? 0)
+        }
 
         func withDateIfMissing(_ key: String) -> DailyActivityEntry {
             DailyActivityEntry(
@@ -1790,6 +1978,7 @@ private extension ClaudeProvider {
                 sessionCount: sessionCount,
                 sessions: sessions,
                 messageCount: messageCount,
+                toolCallCount: toolCallCount,
                 totalTokens: totalTokens,
                 tokens: tokens
             )

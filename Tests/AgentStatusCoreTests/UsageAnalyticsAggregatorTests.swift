@@ -433,6 +433,198 @@ struct UsageAnalyticsAggregatorTests {
         #expect(abs(codexStats.estimatedAPICostUSD - 20.0) < 0.01)
     }
 
+    @Test("Quartile heatmap normalization prevents a single outlier day from crushing normal coding days")
+    func quartileHeatmapResistsOutliers() {
+        let calendar = Self.utcCalendar
+        let now = Self.makeUTCDate(year: 2026, month: 12, day: 8)
+        let day0 = calendar.startOfDay(for: now)
+
+        // 12 active days: 11 normal days (requests 10..60, tokens 1M..6M) + 1 giant outlier day (500M tokens, 800 requests)
+        let values: [(offset: Int, reqs: Int, tokens: Int)] = [
+            (0, 800, 500_000_000),
+            (1, 60, 6_000_000),
+            (2, 55, 5_500_000),
+            (3, 45, 4_500_000),
+            (4, 40, 4_000_000),
+            (5, 35, 3_500_000),
+            (6, 30, 3_000_000),
+            (7, 25, 2_500_000),
+            (8, 20, 2_000_000),
+            (9, 15, 1_500_000),
+            (10, 12, 1_200_000),
+            (11, 10, 1_000_000)
+        ]
+
+        let daily = values.map { entry -> DailyActivityPoint in
+            let date = calendar.date(byAdding: .day, value: -entry.offset, to: day0)!
+            return DailyActivityPoint(
+                id: DailyActivityPoint.dateKey(for: date, calendar: calendar),
+                date: date,
+                provider: .claude,
+                sessions: max(1, entry.reqs / 10),
+                tokens: entry.tokens,
+                requests: entry.reqs
+            )
+        }
+
+        let snap = ProviderUsageSnapshot(
+            provider: .claude,
+            status: .healthy,
+            source: .liveAPI,
+            localStats: LocalUsageStats(dailyActivity: daily),
+            fetchedAt: now
+        )
+
+        let stats = UsageAnalyticsAggregator.aggregate(
+            snapshots: [snap],
+            timeRange: .thirtyDays,
+            providerFilter: .claude,
+            now: now,
+            calendar: calendar
+        )
+
+        let activeCells = stats.contributionGrid.filter { $0.intensityLevel > 0 }
+        #expect(activeCells.count == 12)
+        // Normal high-activity days (55, 60 requests) MUST NOT be crushed to Level 1 by the 800-request / 500M outlier!
+        let levelCounts = Dictionary(grouping: activeCells, by: \.intensityLevel).mapValues(\.count)
+        #expect((levelCounts[4] ?? 0) >= 2)
+        #expect((levelCounts[3] ?? 0) >= 2)
+        #expect((levelCounts[2] ?? 0) >= 2)
+        #expect((levelCounts[1] ?? 0) >= 2)
+        #expect(stats.peakDay?.id == DailyActivityPoint.dateKey(for: day0, calendar: calendar))
+    }
+
+    @Test("mostUsedModels totalTokens reconciles accurately with lifetime totalTokens including cache tokens")
+    func mostUsedModelsReconcilesWithTotalTokens() {
+        let calendar = Self.utcCalendar
+        let now = Self.makeUTCDate(year: 2026, month: 12, day: 8)
+        let day0 = calendar.startOfDay(for: now)
+
+        let opus = ModelBreakdown(
+            id: "claude-opus-5.5",
+            name: "Claude Opus 5.5",
+            inputTokens: 1_500_000_000,
+            outputTokens: 300_000_000,
+            cachedTokens: 58_200_000_000,
+            requestCount: 12_000
+        )
+        let sonnet = ModelBreakdown(
+            id: "claude-sonnet-4.5",
+            name: "Claude Sonnet 4.5",
+            inputTokens: 500_000_000,
+            outputTokens: 200_000_000,
+            cachedTokens: 17_800_000_000,
+            requestCount: 8_000
+        )
+
+        let snap = ProviderUsageSnapshot(
+            provider: .claude,
+            status: .healthy,
+            source: .liveAPI,
+            localStats: LocalUsageStats(
+                perModel: [opus, sonnet],
+                dailyActivity: [
+                    DailyActivityPoint(id: DailyActivityPoint.dateKey(for: day0, calendar: calendar), date: day0, provider: .claude, sessions: 5, tokens: 10_000_000, requests: 80)
+                ],
+                totalInputTokensAllTime: 2_000_000_000,
+                totalOutputTokensAllTime: 500_000_000,
+                totalCacheReadTokensAllTime: 70_000_000_000,
+                totalCacheWriteTokensAllTime: 6_000_000_000,
+                totalSessionsAllTime: 900
+            ),
+            fetchedAt: now
+        )
+
+        let stats = UsageAnalyticsAggregator.aggregate(
+            snapshots: [snap],
+            timeRange: .oneEightyDays,
+            providerFilter: .claude,
+            now: now,
+            calendar: calendar
+        )
+
+        let sumModels = stats.mostUsedModels.compactMap(\.totalTokens).reduce(0, +)
+        #expect(stats.totalTokens == 78_500_000_000)
+        #expect(sumModels == 78_500_000_000)
+        #expect(stats.mostUsedModels.first?.name == "Claude Opus 5.5")
+        #expect(stats.mostUsedModels.first?.totalTokens == 60_000_000_000)
+    }
+
+    @Test("mostEditedProjects ranks real high-session projects above 1-session cache-bloated scratch folders")
+    func mostEditedProjectsRanksBySessionsFirst() {
+        let calendar = Self.utcCalendar
+        let now = Self.makeUTCDate(year: 2026, month: 12, day: 8)
+
+        let claude = ProviderUsageSnapshot(
+            provider: .claude,
+            status: .healthy,
+            source: .liveAPI,
+            localStats: LocalUsageStats(
+                topProjects: [
+                    ProjectActivityStat(
+                        name: "2026-12-07-scratch-live",
+                        path: "/Users/dev/2026-12-07-scratch-live",
+                        provider: .claude,
+                        sessions: 1,
+                        tokens: 1_400_000_000,
+                        lastActiveAt: now
+                    ),
+                    ProjectActivityStat(
+                        name: "main-product",
+                        path: "/Users/dev/main-product",
+                        provider: .claude,
+                        sessions: 80,
+                        tokens: 95_000_000,
+                        lastActiveAt: now.addingTimeInterval(-3_600)
+                    ),
+                    ProjectActivityStat(
+                        name: "backend-api",
+                        path: "/Users/dev/backend-api",
+                        provider: .claude,
+                        sessions: 35,
+                        tokens: 40_000_000,
+                        lastActiveAt: now.addingTimeInterval(-7_200)
+                    )
+                ]
+            ),
+            fetchedAt: now
+        )
+
+        let codex = ProviderUsageSnapshot(
+            provider: .codex,
+            status: .healthy,
+            source: .liveAPI,
+            localStats: LocalUsageStats(
+                topProjects: [
+                    ProjectActivityStat(
+                        name: "backend-api",
+                        path: "/Users/dev/backend-api",
+                        provider: .codex,
+                        sessions: 50,
+                        tokens: 30_000_000,
+                        lastActiveAt: now
+                    )
+                ]
+            ),
+            fetchedAt: now
+        )
+
+        let stats = UsageAnalyticsAggregator.aggregate(
+            snapshots: [claude, codex],
+            timeRange: .oneEightyDays,
+            providerFilter: .all,
+            now: now,
+            calendar: calendar
+        )
+
+        // Merged backend-api has 35+50=85 sessions (#1, dominant Codex), main-product has 80 sessions (#2), scratch folder has 1 session (#3)
+        #expect(stats.mostEditedProjects.map(\.name) == ["backend-api", "main-product", "2026-12-07-scratch-live"])
+        #expect(stats.mostEditedProjects[0].sessions == 85)
+        #expect(stats.mostEditedProjects[0].provider == .codex)
+        #expect(stats.mostEditedProjects[1].sessions == 80)
+        #expect(stats.mostEditedProjects[2].sessions == 1)
+    }
+
     @Test("Current streak continues from yesterday when today has no activity yet")
     func currentStreakCountsFromYesterday() {
         let calendar = Self.utcCalendar

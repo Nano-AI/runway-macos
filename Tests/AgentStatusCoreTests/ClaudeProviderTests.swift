@@ -188,10 +188,10 @@ private final class InMemoryFileSystem: FileSystemReading, @unchecked Sendable {
         lock.unlock()
     }
 
-    var lastListFilesMaxFiles: Int? {
+    var firstListFilesMaxFiles: Int? {
         lock.lock()
         defer { lock.unlock() }
-        return recordedListFilesCalls.last?.maxFiles
+        return recordedListFilesCalls.first?.maxFiles
     }
 
     func readData(at url: URL) throws -> Data {
@@ -246,6 +246,44 @@ private final class InMemoryFileSystem: FileSystemReading, @unchecked Sendable {
         matched.sort { $0.1 > $1.1 }
         if maxFiles > 0 && matched.count > maxFiles {
             return Array(matched.prefix(maxFiles).map(\.0))
+        }
+        return matched.map(\.0)
+    }
+
+    func listDirectories(
+        under url: URL,
+        modifiedSince: Date?,
+        maxDirectories: Int
+    ) -> [URL] {
+        lock.lock()
+        let prefix = url.standardizedFileURL.path.hasSuffix("/")
+            ? url.standardizedFileURL.path
+            : url.standardizedFileURL.path + "/"
+        var dirDates: [String: Date] = [:]
+        for (path, entry) in files {
+            guard path.hasPrefix(prefix) else { continue }
+            let remainder = path.dropFirst(prefix.count)
+            let parts = remainder.split(separator: "/")
+            guard parts.count >= 2 else { continue }
+            let dirPath = prefix + String(parts[0])
+            if let existing = dirDates[dirPath] {
+                dirDates[dirPath] = max(existing, entry.modifiedAt)
+            } else {
+                dirDates[dirPath] = entry.modifiedAt
+            }
+        }
+        lock.unlock()
+
+        var matched: [(URL, Date)] = []
+        for (dirPath, modDate) in dirDates {
+            if let modifiedSince, modDate < modifiedSince {
+                continue
+            }
+            matched.append((URL(fileURLWithPath: dirPath, isDirectory: true), modDate))
+        }
+        matched.sort { $0.1 > $1.1 }
+        if maxDirectories > 0 && matched.count > maxDirectories {
+            return Array(matched.prefix(maxDirectories).map(\.0))
         }
         return matched.map(\.0)
     }
@@ -784,7 +822,7 @@ struct ClaudeProviderTests {
         let snapshot = await provider.fetchSnapshot(now: now)
         let stats = try! #require(snapshot.localStats)
 
-        #expect(fs.lastListFilesMaxFiles == 200)
+        #expect(fs.firstListFilesMaxFiles == 200)
         #expect(stats.sessionsToday == 1)
         #expect(stats.sessionsLast7Days == 2)
 
@@ -1108,21 +1146,25 @@ struct ClaudeProviderTests {
         #expect(stats.topProjects.count == 10)
         #expect(stats.topProjects.allSatisfy { $0.provider == .claude })
 
-        // Rank 1: my-app (20,000 tokens, decoded from encoded folder name)
-        #expect(stats.topProjects[0].name == "my-app")
-        #expect(stats.topProjects[0].path == "/Users/testuser/Documents/my-app")
-        #expect(stats.topProjects[0].tokens == 20_000)
-        #expect(stats.topProjects[0].sessions == 1)
+        // Ranked primarily by sessions desc, then non-cached coding tokens desc:
+        // Rank 1: agentstatus (2 sessions, 15,000 coding tokens, normalized trailing slash)
+        #expect(stats.topProjects[0].name == "agentstatus")
+        #expect(stats.topProjects[0].path == "/Users/testuser/Documents/agentstatus")
+        #expect(stats.topProjects[0].sessions == 2)
+        #expect(stats.topProjects[0].tokens == 15_000)
 
-        // Rank 2: agentstatus (15,000 tokens, 2 sessions, normalized trailing slash)
-        #expect(stats.topProjects[1].name == "agentstatus")
-        #expect(stats.topProjects[1].path == "/Users/testuser/Documents/agentstatus")
-        #expect(stats.topProjects[1].tokens == 15_000)
+        // Rank 2: tie-two (2 sessions, 5,000 coding tokens)
+        #expect(stats.topProjects[1].name == "tie-two")
         #expect(stats.topProjects[1].sessions == 2)
+        #expect(stats.topProjects[1].tokens == 5_000)
 
-        // Rank 3 & 4: tie at 5,000 tokens broken by sessions desc (tie-two before tie-one)
-        #expect(stats.topProjects[2].name == "tie-two")
-        #expect(stats.topProjects[2].sessions == 2)
+        // Rank 3: my-app (1 session, 20,000 tokens, decoded from encoded folder name) beats tie-one (1 session, 5,000)
+        #expect(stats.topProjects[2].name == "my-app")
+        #expect(stats.topProjects[2].path == "/Users/testuser/Documents/my-app")
+        #expect(stats.topProjects[2].sessions == 1)
+        #expect(stats.topProjects[2].tokens == 20_000)
+
+        // Rank 4: tie-one (1 session, 5,000 tokens)
         #expect(stats.topProjects[3].name == "tie-one")
         #expect(stats.topProjects[3].sessions == 1)
     }
@@ -1383,5 +1425,165 @@ struct ClaudeProviderTests {
         #expect(snap2.accountIdentifier == "dev@anthropic.com")
         #expect(runner.callCount == 1)
         #expect(keychain.callCount == 2)
+    }
+
+    @Test("Merges full stats-cache.json modelUsage with JSONL perModel so lifetime billions are never dropped")
+    func mergesFullStatsCacheModelUsageWithJSONL() async {
+        let now = ClaudeTestFixtures.fixedNow
+        let fs = InMemoryFileSystem()
+
+        // stats-cache has 75B lifetime tokens across 3 models (including older claude-opus-5 not present in recent JSONL)
+        fs.addFile(
+            relativePath: ".claude/stats-cache.json",
+            content: """
+            {
+              "totalSessions": 600,
+              "dailyActivity": [
+                { "date": "2026-04-11", "sessionCount": 5, "toolCallCount": 320 }
+              ],
+              "modelUsage": {
+                "claude-opus-5-5": {
+                  "inputTokens": 400000,
+                  "outputTokens": 200000000,
+                  "cacheReadInputTokens": 40000000000,
+                  "cacheCreationInputTokens": 1000000000
+                },
+                "claude-opus-5": {
+                  "inputTokens": 700000,
+                  "outputTokens": 80000000,
+                  "cacheReadInputTokens": 19000000000,
+                  "cacheCreationInputTokens": 400000000
+                },
+                "claude-sonnet-5": {
+                  "inputTokens": 100000,
+                  "outputTokens": 10000000,
+                  "cacheReadInputTokens": 4400000000,
+                  "cacheCreationInputTokens": 130000000
+                }
+              }
+            }
+            """,
+            modifiedAt: now
+        )
+
+        // Recent JSONL only covers 1 small session of claude-opus-5-5 (10M) + 1 brand new model claude-haiku-5-5 (5M)
+        fs.addFile(
+            relativePath: ".claude/projects/-Users-testuser-Documents-runway/s1.jsonl",
+            content: """
+            {"type":"assistant","sessionId":"s1","cwd":"/Users/testuser/Documents/runway","timestamp":"2026-04-11T17:00:00Z","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":5000,"output_tokens":5000,"cache_read_input_tokens":10000000,"cache_creation_input_tokens":100000}}}
+            {"type":"assistant","sessionId":"s1","cwd":"/Users/testuser/Documents/runway","timestamp":"2026-04-11T17:05:00Z","message":{"id":"m2","model":"claude-haiku-5-5","usage":{"input_tokens":2000,"output_tokens":3000,"cache_read_input_tokens":5000000,"cache_creation_input_tokens":50000}}}
+            """,
+            modifiedAt: now
+        )
+
+        let provider = ClaudeProvider(
+            httpClient: MockHTTPClient(responses: []),
+            keychain: MockKeychainReader(outcomes: [.data(nil)]),
+            fileSystem: fs,
+            homeDirectory: fs.homeDirectory
+        )
+
+        let snap = await provider.fetchSnapshot(now: now)
+        let stats = try! #require(snap.localStats)
+
+        // All 4 models present: 3 from stats-cache (preserving full 65B+ totals) + 1 new from JSONL
+        #expect(stats.perModel.count == 4)
+        #expect(stats.perModel[0].id == "claude-opus-5-5")
+        #expect(stats.perModel[0].totalTokens == 41_200_400_000)
+        #expect(stats.perModel[1].id == "claude-opus-5")
+        #expect(stats.perModel[1].totalTokens == 19_480_700_000)
+        #expect(stats.perModel[2].id == "claude-sonnet-5")
+        #expect(stats.perModel[2].totalTokens == 4_540_100_000)
+        #expect(stats.perModel[3].id == "claude-haiku-5-5")
+        #expect(stats.perModel[3].totalTokens == 5_055_000)
+
+        // Sum of perModel reconciles with lifetime tokens (~65.2B), NOT dropped to 15M!
+        let modelSum = stats.perModel.compactMap(\.totalTokens).reduce(0, +)
+        #expect(modelSum > 65_000_000_000)
+
+        // toolCallCount falls back cleanly into dailyActivity.requests when messageCount is absent
+        #expect(stats.dailyActivity.first?.requests == 320)
+    }
+
+    @Test("Ranks topProjects by real top-level sessions across all project directories, ignoring subagent & cache-read bloat and generic root dirs")
+    func ranksTopProjectsByRealSessionsIgnoringSubagentAndCacheBloat() async {
+        let now = ClaudeTestFixtures.fixedNow
+        let fs = InMemoryFileSystem()
+
+        // Project A ("kalshi-trading"): 5 real top-level sessions spread across 60 days, moderate non-cached tokens
+        for idx in 1...5 {
+            let ts = now.addingTimeInterval(TimeInterval(-idx * 10 * 86_400))
+            let fmt = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
+            fs.addFile(
+                relativePath: ".claude/projects/-Users-testuser-Documents-kalshi-trading/session-\(idx).jsonl",
+                content: """
+                {"type":"user","sessionId":"k\(idx)","cwd":"/Users/testuser/Documents/kalshi-trading","timestamp":"\(fmt.format(ts))"}
+                {"type":"assistant","sessionId":"k\(idx)","timestamp":"\(fmt.format(ts))","message":{"model":"claude-opus-5-5","usage":{"input_tokens":5000,"output_tokens":2000,"cache_read_input_tokens":100000}}}
+                """,
+                modifiedAt: ts
+            )
+        }
+
+        // Project B ("desin"): ONLY 1 top-level session, PLUS 25 nested subagent .jsonl files with 1.4B cache_read bloat!
+        fs.addFile(
+            relativePath: ".claude/projects/-Users-testuser-Documents-desin/main-session.jsonl",
+            content: """
+            {"type":"user","sessionId":"d-main","cwd":"/Users/testuser/Documents/desin","timestamp":"2026-04-11T17:00:00Z"}
+            {"type":"assistant","sessionId":"d-main","timestamp":"2026-04-11T17:01:00Z","message":{"model":"claude-opus-5-5","usage":{"input_tokens":500,"output_tokens":500,"cache_read_input_tokens":900000000}}}
+            """,
+            modifiedAt: now.addingTimeInterval(-60)
+        )
+        for subIdx in 1...25 {
+            fs.addFile(
+                relativePath: ".claude/projects/-Users-testuser-Documents-desin/main-session/subagents/agent-\(subIdx).jsonl",
+                content: """
+                {"type":"assistant","sessionId":"d-sub-\(subIdx)","cwd":"/Users/testuser/Documents/desin","timestamp":"2026-04-11T17:02:00Z","message":{"model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":100,"cache_read_input_tokens":50000000}}}
+                """,
+                modifiedAt: now.addingTimeInterval(-30)
+            )
+        }
+
+        // Generic root directories (~ and ~/Documents) should NOT pollute topProjects
+        for idx in 1...8 {
+            fs.addFile(
+                relativePath: ".claude/projects/-Users-testuser-Documents/doc-\(idx).jsonl",
+                content: """
+                {"type":"user","sessionId":"doc\(idx)","cwd":"/Users/testuser/Documents","timestamp":"2026-04-11T16:00:00Z"}
+                {"type":"assistant","sessionId":"doc\(idx)","timestamp":"2026-04-11T16:01:00Z","message":{"model":"claude-sonnet-5","usage":{"input_tokens":1000,"output_tokens":500}}}
+                """,
+                modifiedAt: now.addingTimeInterval(-120)
+            )
+            fs.addFile(
+                relativePath: ".claude/projects/-Users-testuser/home-\(idx).jsonl",
+                content: """
+                {"type":"user","sessionId":"home\(idx)","cwd":"/Users/testuser","timestamp":"2026-04-11T16:00:00Z"}
+                {"type":"assistant","sessionId":"home\(idx)","timestamp":"2026-04-11T16:01:00Z","message":{"model":"claude-sonnet-5","usage":{"input_tokens":1000,"output_tokens":500}}}
+                """,
+                modifiedAt: now.addingTimeInterval(-120)
+            )
+        }
+
+        let provider = ClaudeProvider(
+            httpClient: MockHTTPClient(responses: []),
+            keychain: MockKeychainReader(outcomes: [.data(nil)]),
+            fileSystem: fs,
+            homeDirectory: fs.homeDirectory
+        )
+
+        let snap = await provider.fetchSnapshot(now: now)
+        let stats = try! #require(snap.localStats)
+
+        // Generic roots (~ and ~/Documents) excluded
+        #expect(!stats.topProjects.contains(where: { $0.name == "Documents" || $0.name == "testuser" }))
+        #expect(stats.topProjects.count == 2)
+
+        // Rank 1 MUST be kalshi-trading (5 real sessions), beating desin (1 top-level session despite 25 subagents & 2B cache reads)
+        #expect(stats.topProjects[0].name == "kalshi-trading")
+        #expect(stats.topProjects[0].sessions == 5)
+        #expect(stats.topProjects[0].tokens == 35_000) // non-cached coding tokens only (5 * 7000)
+
+        #expect(stats.topProjects[1].name == "desin")
+        #expect(stats.topProjects[1].sessions == 1) // 25 subagent files NOT counted as 25 extra sessions
+        #expect(stats.topProjects[1].tokens == 6_000) // non-cached coding tokens (1000 + 25*200), NOT 2B cache reads!
     }
 }

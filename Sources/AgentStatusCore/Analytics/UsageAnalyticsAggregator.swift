@@ -35,8 +35,10 @@ public enum UsageAnalyticsAggregator {
             var date: Date
             var tokensByProvider: [ProviderID: Int] = [:]
             var sessionsByProvider: [ProviderID: Int] = [:]
+            var requestsByProvider: [ProviderID: Int] = [:]
             var totalTokens: Int = 0
             var totalSessions: Int = 0
+            var totalRequests: Int = 0
         }
 
         var dayMap: [String: DayAccumulator] = [:]
@@ -110,8 +112,10 @@ public enum UsageAnalyticsAggregator {
                 var acc = dayMap[key] ?? DayAccumulator(date: pointDay)
                 acc.totalTokens += point.tokens
                 acc.totalSessions += point.sessions
+                acc.totalRequests += point.requests
                 acc.tokensByProvider[provider, default: 0] += point.tokens
                 acc.sessionsByProvider[provider, default: 0] += point.sessions
+                acc.requestsByProvider[provider, default: 0] += point.requests
                 dayMap[key] = acc
 
                 summedProviderTokens += point.tokens
@@ -150,36 +154,94 @@ public enum UsageAnalyticsAggregator {
         let totalCachedTokens = totalCacheReadTokens + totalCacheWriteTokens
 
         // Build contiguous contribution grid for `gridDays` ending today
-        var rawGrid: [(id: String, date: Date, tokens: Int, sessions: Int, dominant: ProviderID?)] = []
+        struct RawGridDay {
+            let id: String
+            let date: Date
+            let tokens: Int
+            let sessions: Int
+            let requests: Int
+            let dominant: ProviderID?
+            var isActive: Bool { tokens > 0 || sessions > 0 || requests > 0 }
+        }
+
+        var rawGrid: [RawGridDay] = []
         rawGrid.reserveCapacity(gridDays)
 
         for offset in 0..<gridDays {
             let dayDate = calendar.date(byAdding: .day, value: offset, to: gridStartDate) ?? todayStart
             let key = DailyActivityPoint.dateKey(for: dayDate, calendar: calendar)
-            if let acc = dayMap[key], acc.totalTokens > 0 || acc.totalSessions > 0 {
+            if let acc = dayMap[key], acc.totalTokens > 0 || acc.totalSessions > 0 || acc.totalRequests > 0 {
                 let dominant = dominantProvider(
                     tokensByProvider: acc.tokensByProvider,
                     sessionsByProvider: acc.sessionsByProvider
                 )
-                rawGrid.append((key, dayDate, acc.totalTokens, acc.totalSessions, dominant))
+                rawGrid.append(RawGridDay(
+                    id: key,
+                    date: dayDate,
+                    tokens: acc.totalTokens,
+                    sessions: acc.totalSessions,
+                    requests: acc.totalRequests,
+                    dominant: dominant
+                ))
             } else {
-                rawGrid.append((key, dayDate, 0, 0, nil))
+                rawGrid.append(RawGridDay(
+                    id: key,
+                    date: dayDate,
+                    tokens: 0,
+                    sessions: 0,
+                    requests: 0,
+                    dominant: nil
+                ))
             }
         }
 
-        let maxGridTokens = rawGrid.map(\.tokens).max() ?? 0
-        let maxGridSessions = rawGrid.map(\.sessions).max() ?? 0
-        let useTokensForIntensity = maxGridTokens > 0
+        // Choose a consistent, non-skewed daily activity metric across the window:
+        // prefer requests (messages/turns) when populated across >= half of active days,
+        // else sessions when populated across >= half of active days, else tokens.
+        let activeGridDays = rawGrid.filter(\.isActive)
+        let daysWithRequests = activeGridDays.filter { $0.requests > 0 }.count
+        let daysWithSessions = activeGridDays.filter { $0.sessions > 0 }.count
+        let halfActive = max(1, (activeGridDays.count + 1) / 2)
 
-        let contributionGrid: [ContributionCell] = rawGrid.map { item in
-            let level = intensityLevel(
-                tokens: item.tokens,
-                sessions: item.sessions,
-                maxTokens: maxGridTokens,
-                maxSessions: maxGridSessions,
-                useTokens: useTokensForIntensity
-            )
-            return ContributionCell(
+        enum GridMetric {
+            case requests
+            case sessions
+            case tokens
+        }
+
+        let chosenMetric: GridMetric
+        if daysWithRequests >= halfActive && daysWithRequests > 0 {
+            chosenMetric = .requests
+        } else if daysWithSessions >= halfActive && daysWithSessions > 0 {
+            chosenMetric = .sessions
+        } else {
+            chosenMetric = .tokens
+        }
+
+        func activityScore(for day: RawGridDay) -> Double {
+            guard day.isActive else { return 0.0 }
+            switch chosenMetric {
+            case .requests:
+                if day.requests > 0 { return Double(day.requests) }
+                if day.sessions > 0 { return Double(day.sessions) }
+                return 1.0
+            case .sessions:
+                if day.sessions > 0 { return Double(day.sessions) }
+                if day.requests > 0 { return Double(day.requests) }
+                return 1.0
+            case .tokens:
+                if day.tokens > 0 { return Double(day.tokens) }
+                return Double(max(day.sessions, max(day.requests, 1)))
+            }
+        }
+
+        let positiveScores = rawGrid.map(activityScore).filter { $0 > 0 }.sorted()
+        let quartiles = computeQuartiles(sortedPositive: positiveScores)
+
+        let scoredGrid: [(cell: ContributionCell, score: Double)] = rawGrid.map { item in
+            let score = activityScore(for: item)
+            let level = quartileIntensityLevel(score: score, quartiles: quartiles)
+            let cell = ContributionCell(
                 id: item.id,
                 date: item.date,
                 totalTokens: item.tokens,
@@ -187,12 +249,14 @@ public enum UsageAnalyticsAggregator {
                 dominantProvider: item.dominant,
                 intensityLevel: level
             )
+            return (cell, score)
         }
+        let contributionGrid: [ContributionCell] = scoredGrid.map(\.cell)
 
         // Active days and streaks across active dates within selected range
         let activeDates: Set<Date> = Set(
             dayMap.values
-                .filter { $0.totalTokens > 0 || $0.totalSessions > 0 }
+                .filter { $0.totalTokens > 0 || $0.totalSessions > 0 || $0.totalRequests > 0 }
                 .map(\.date)
         )
         let activeDays = activeDates.count
@@ -241,17 +305,21 @@ public enum UsageAnalyticsAggregator {
         let mostEditedProjects = mergeProjects(from: filteredSnapshots)
 
         let favoriteModel = mostUsedModels.first
-        let peakDay = contributionGrid
-            .filter { $0.totalTokens > 0 || $0.totalSessions > 0 }
+        let peakDay = scoredGrid
+            .filter { $0.score > 0 }
             .max { lhs, rhs in
-                if lhs.totalTokens != rhs.totalTokens {
-                    return lhs.totalTokens < rhs.totalTokens
+                if lhs.score != rhs.score {
+                    return lhs.score < rhs.score
                 }
-                if lhs.totalSessions != rhs.totalSessions {
-                    return lhs.totalSessions < rhs.totalSessions
+                if lhs.cell.totalTokens != rhs.cell.totalTokens {
+                    return lhs.cell.totalTokens < rhs.cell.totalTokens
                 }
-                return lhs.date < rhs.date
-            }
+                if lhs.cell.totalSessions != rhs.cell.totalSessions {
+                    return lhs.cell.totalSessions < rhs.cell.totalSessions
+                }
+                return lhs.cell.date < rhs.cell.date
+            }?
+            .cell
         let averageTokensPerActiveDay = activeDays > 0 ? totalTokens / activeDays : 0
 
         let peakHour: Int? = combinedHourlyActivity
@@ -331,13 +399,13 @@ public enum UsageAnalyticsAggregator {
             }
             return ModelAPIRate(inputPerM: 15.0, outputPerM: 75.0, cacheReadPerM: 1.50, cacheWritePerM: 18.75)
         }
-        if lower.contains("sonnet") {
+        if lower.contains("sonnet") || lower.contains("fable") {
             return ModelAPIRate(inputPerM: 3.0, outputPerM: 15.0, cacheReadPerM: 0.30, cacheWritePerM: 3.75)
         }
         if lower.contains("haiku") {
             return ModelAPIRate(inputPerM: 0.80, outputPerM: 4.0, cacheReadPerM: 0.08, cacheWritePerM: 1.0)
         }
-        if lower.contains("codex") || lower.contains("gpt-5") || lower.contains("o3") || lower.contains("o4") || lower.contains("gpt-4") {
+        if lower.contains("codex") || lower.contains("gpt-6") || lower.contains("gpt-5") || lower.contains("o3") || lower.contains("o4") || lower.contains("gpt-4") {
             return ModelAPIRate(inputPerM: 2.0, outputPerM: 8.0, cacheReadPerM: 0.50, cacheWritePerM: 2.0)
         }
         if lower.contains("gemini") {
@@ -489,28 +557,52 @@ public enum UsageAnalyticsAggregator {
         }.first
     }
 
-    private static func intensityLevel(
-        tokens: Int,
-        sessions: Int,
-        maxTokens: Int,
-        maxSessions: Int,
-        useTokens: Bool
-    ) -> Int {
-        guard tokens > 0 || sessions > 0 else { return 0 }
-        let ratio: Double
-        if useTokens, maxTokens > 0 {
-            ratio = Double(tokens) / Double(maxTokens)
-        } else if maxSessions > 0 {
-            ratio = Double(sessions) / Double(maxSessions)
-        } else {
-            return 0
-        }
+    private struct ScoreQuartiles {
+        let q1: Double
+        let q2: Double
+        let q3: Double
+        let minVal: Double
+        let maxVal: Double
+        let count: Int
+    }
 
-        if ratio <= 0 { return 0 }
-        if ratio <= 0.25 { return 1 }
-        if ratio <= 0.50 { return 2 }
-        if ratio <= 0.75 { return 3 }
-        return 4
+    private static func computeQuartiles(sortedPositive: [Double]) -> ScoreQuartiles? {
+        guard let first = sortedPositive.first, let last = sortedPositive.last else {
+            return nil
+        }
+        return ScoreQuartiles(
+            q1: percentile(sortedPositive, p: 0.25),
+            q2: percentile(sortedPositive, p: 0.50),
+            q3: percentile(sortedPositive, p: 0.75),
+            minVal: first,
+            maxVal: last,
+            count: sortedPositive.count
+        )
+    }
+
+    private static func percentile(_ sorted: [Double], p: Double) -> Double {
+        guard !sorted.isEmpty else { return 0.0 }
+        if sorted.count == 1 { return sorted[0] }
+        let clampedP = max(0.0, min(1.0, p))
+        let pos = clampedP * Double(sorted.count - 1)
+        let lower = Int(floor(pos))
+        let upper = Int(ceil(pos))
+        if lower == upper {
+            return sorted[lower]
+        }
+        let weight = pos - Double(lower)
+        return sorted[lower] * (1.0 - weight) + sorted[upper] * weight
+    }
+
+    private static func quartileIntensityLevel(score: Double, quartiles: ScoreQuartiles?) -> Int {
+        guard score > 0, let q = quartiles else { return 0 }
+        if q.count == 1 { return 4 }
+        if q.minVal == q.maxVal { return 2 }
+        if score >= q.maxVal { return 4 }
+        if score > q.q3 { return 4 }
+        if score > q.q2 { return 3 }
+        if score > q.q1 { return 2 }
+        return 1
     }
 
     private static func computeStreaks(
@@ -669,9 +761,9 @@ public enum UsageAnalyticsAggregator {
         }
 
         return map.values.compactMap { acc -> ProjectActivityStat? in
-            guard let provider = dominantProvider(
-                tokensByProvider: acc.tokensByProvider,
-                sessionsByProvider: acc.sessionsByProvider
+            guard let provider = dominantProviderBySessionsFirst(
+                sessionsByProvider: acc.sessionsByProvider,
+                tokensByProvider: acc.tokensByProvider
             ) else {
                 return nil
             }
@@ -686,13 +778,29 @@ public enum UsageAnalyticsAggregator {
             )
         }
         .sorted { lhs, rhs in
-            if lhs.tokens != rhs.tokens { return lhs.tokens > rhs.tokens }
             if lhs.sessions != rhs.sessions { return lhs.sessions > rhs.sessions }
+            if lhs.tokens != rhs.tokens { return lhs.tokens > rhs.tokens }
             let ld = lhs.lastActiveAt ?? .distantPast
             let rd = rhs.lastActiveAt ?? .distantPast
             if ld != rd { return ld > rd }
             return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
+    }
+
+    private static func dominantProviderBySessionsFirst(
+        sessionsByProvider: [ProviderID: Int],
+        tokensByProvider: [ProviderID: Int]
+    ) -> ProviderID? {
+        let candidates = Set(sessionsByProvider.keys).union(tokensByProvider.keys)
+        return candidates.sorted { lhs, rhs in
+            let ls = sessionsByProvider[lhs] ?? 0
+            let rs = sessionsByProvider[rhs] ?? 0
+            if ls != rs { return ls > rs }
+            let lt = tokensByProvider[lhs] ?? 0
+            let rt = tokensByProvider[rhs] ?? 0
+            if lt != rt { return lt > rt }
+            return canonicalOrder(lhs) < canonicalOrder(rhs)
+        }.first
     }
 
     private static func addOptional(_ lhs: Int?, _ rhs: Int?) -> Int? {
