@@ -1,0 +1,413 @@
+import Foundation
+import Testing
+@testable import AgentStatusCore
+
+private final class ScriptedProvider: UsageProvider, @unchecked Sendable {
+    let id: ProviderID
+    private let lock = NSLock()
+    private var responses: [(Date) -> ProviderUsageSnapshot]
+    private var callCount: Int = 0
+
+    init(id: ProviderID, responses: [(Date) -> ProviderUsageSnapshot]) {
+        self.id = id
+        self.responses = responses
+    }
+
+    var invocations: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return callCount
+    }
+
+    func fetchSnapshot(now: Date) async -> ProviderUsageSnapshot {
+        let handler: (Date) -> ProviderUsageSnapshot = {
+            lock.lock()
+            defer { lock.unlock() }
+            let idx = min(callCount, max(0, responses.count - 1))
+            callCount += 1
+            return responses[idx]
+        }()
+        return handler(now)
+    }
+}
+
+private final class ScriptedActiveAgentMonitor: ActiveAgentMonitoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var snapshot: ActiveAgentSnapshot
+    private var callCount: Int = 0
+
+    init(snapshot: ActiveAgentSnapshot) {
+        self.snapshot = snapshot
+    }
+
+    var invocations: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return callCount
+    }
+
+    func setSnapshot(_ next: ActiveAgentSnapshot) {
+        lock.lock()
+        snapshot = next
+        lock.unlock()
+    }
+
+    func sampleActiveAgents(now: Date) async -> ActiveAgentSnapshot {
+        lock.withLock {
+            callCount += 1
+            return snapshot
+        }
+    }
+}
+
+private final class FakeLaunchAtLoginController: LaunchAtLoginControlling, @unchecked Sendable {
+    let isAvailable: Bool
+    private let lock = NSLock()
+    private var _isEnabled: Bool
+    private let shouldThrow: Bool
+
+    init(isAvailable: Bool = true, isEnabled: Bool = false, shouldThrow: Bool = false) {
+        self.isAvailable = isAvailable
+        self._isEnabled = isEnabled
+        self.shouldThrow = shouldThrow
+    }
+
+    var isEnabled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isEnabled
+    }
+
+    func setEnabled(_ enabled: Bool) throws {
+        if shouldThrow {
+            throw NSError(domain: "LaunchTest", code: 1, userInfo: [NSLocalizedDescriptionKey: "Registration failed"])
+        }
+        lock.lock()
+        _isEnabled = enabled
+        lock.unlock()
+    }
+}
+
+@MainActor
+private func makeIsolatedDefaults() -> UserDefaults {
+    let suite = "com.runway.tests.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defaults.removePersistentDomain(forName: suite)
+    return defaults
+}
+
+@Suite("UsageStore & AppSettings")
+struct UsageStoreTests {
+    @Test("refreshAll polls enabled providers concurrently in canonical order and samples active agents")
+    @MainActor
+    func refreshAllPollsEnabledProvidersAndActiveAgents() async {
+        let defaults = makeIsolatedDefaults()
+        let settings = AppSettings(userDefaults: defaults)
+        settings.setProvider(.codex, enabled: false)
+
+        let fixedNow = Date(timeIntervalSince1970: 1_760_000_000)
+        let monitor = ScriptedActiveAgentMonitor(
+            snapshot: ActiveAgentSnapshot(perProvider: [.antigravity: 2, .claude: 1], sampledAt: fixedNow)
+        )
+
+        let agy = ScriptedProvider(id: .antigravity, responses: [{ now in
+            ProviderUsageSnapshot(
+                provider: .antigravity,
+                status: .healthy,
+                source: .liveCLI,
+                primaryWindow: UsageWindow(id: "g5", label: "5h", usedPercent: 25),
+                fetchedAt: now
+            )
+        }])
+        let codex = ScriptedProvider(id: .codex, responses: [{ now in
+            ProviderUsageSnapshot(
+                provider: .codex,
+                status: .healthy,
+                source: .liveAPI,
+                primaryWindow: UsageWindow(id: "x5", label: "5h", usedPercent: 50),
+                fetchedAt: now
+            )
+        }])
+        let claude = ScriptedProvider(id: .claude, responses: [{ now in
+            ProviderUsageSnapshot(
+                provider: .claude,
+                status: .warning,
+                source: .liveAPI,
+                primaryWindow: UsageWindow(id: "c5", label: "5h", usedPercent: 80),
+                fetchedAt: now
+            )
+        }])
+
+        let store = UsageStore(
+            settings: settings,
+            providers: [claude, codex, agy],
+            activeAgentMonitor: monitor,
+            nowProvider: { fixedNow }
+        )
+
+        #expect(store.overallHealth == .loading)
+
+        await store.refreshAll()
+
+        #expect(agy.invocations == 1)
+        #expect(codex.invocations == 0)
+        #expect(claude.invocations == 1)
+        #expect(monitor.invocations == 1)
+        #expect(store.activeAgents.totalRunning == 3)
+        #expect(store.activeAgents.count(for: .antigravity) == 2)
+        #expect(store.orderedSnapshots.map(\.provider) == [.antigravity, .claude])
+        #expect(store.snapshot(for: .antigravity).headlineUsedPercent == 25)
+        #expect(store.snapshot(for: .claude).headlineUsedPercent == 80)
+        #expect(store.lastUpdatedAt == fixedNow)
+        #expect(store.overallHealth == .live)
+    }
+
+    @Test("Transient failure retains last-known-good snapshot marked stale")
+    @MainActor
+    func retainsLastKnownGoodAsStale() async {
+        let defaults = makeIsolatedDefaults()
+        let settings = AppSettings(userDefaults: defaults)
+        settings.enabledProviders = [.claude]
+
+        let t1 = Date(timeIntervalSince1970: 1_760_000_000)
+        let t2 = t1.addingTimeInterval(300)
+        let box = SendableDateBox(t1)
+
+        let claude = ScriptedProvider(id: .claude, responses: [
+            { now in
+                ProviderUsageSnapshot(
+                    provider: .claude,
+                    status: .healthy,
+                    source: .liveAPI,
+                    planName: "Max",
+                    primaryWindow: UsageWindow(id: "five_hour", label: "5h", usedPercent: 44),
+                    fetchedAt: now
+                )
+            },
+            { now in
+                ProviderUsageSnapshot(
+                    provider: .claude,
+                    status: .unavailable(reason: "HTTP 429 rate limited"),
+                    source: .none,
+                    fetchedAt: now
+                )
+            }
+        ])
+
+        let store = UsageStore(
+            settings: settings,
+            providers: [claude],
+            activeAgentMonitor: NoopActiveAgentMonitor(),
+            nowProvider: { box.get() }
+        )
+
+        await store.refreshAll()
+        #expect(store.snapshot(for: .claude).status == .healthy)
+        #expect(store.snapshot(for: .claude).headlineUsedPercent == 44)
+
+        box.set(t2)
+        await store.refreshAll()
+
+        let retained = store.snapshot(for: .claude)
+        #expect(retained.status == .stale(reason: "HTTP 429 rate limited"))
+        #expect(retained.source == .cached)
+        #expect(retained.headlineUsedPercent == 44)
+        #expect(retained.fetchedAt == t1)
+        #expect(store.overallHealth == .stale)
+    }
+
+    @Test("Unauthenticated response replaces prior live snapshot so sign-in hint surfaces")
+    @MainActor
+    func unauthenticatedReplacesPriorSnapshot() async {
+        let defaults = makeIsolatedDefaults()
+        let settings = AppSettings(userDefaults: defaults)
+        settings.enabledProviders = [.claude]
+
+        let claude = ScriptedProvider(id: .claude, responses: [
+            { now in
+                ProviderUsageSnapshot(
+                    provider: .claude,
+                    status: .healthy,
+                    source: .liveAPI,
+                    primaryWindow: UsageWindow(id: "five_hour", label: "5h", usedPercent: 20),
+                    fetchedAt: now
+                )
+            },
+            { now in
+                ProviderUsageSnapshot(
+                    provider: .claude,
+                    status: .unauthenticated(hint: ProviderID.claude.signInHint),
+                    source: .none,
+                    fetchedAt: now
+                )
+            }
+        ])
+
+        let store = UsageStore(
+            settings: settings,
+            providers: [claude],
+            activeAgentMonitor: NoopActiveAgentMonitor()
+        )
+        await store.refreshAll()
+        #expect(store.snapshot(for: .claude).status == .healthy)
+
+        await store.refresh(provider: .claude)
+        #expect(store.snapshot(for: .claude).status == .unauthenticated(hint: ProviderID.claude.signInHint))
+        #expect(store.overallHealth == .offline)
+    }
+
+    @Test("injectSnapshotsForPreview populates store, activeAgents, and aggregatedStats cleanly")
+    @MainActor
+    func previewInjectionAndAggregatedStats() async {
+        let defaults = makeIsolatedDefaults()
+        let settings = AppSettings(userDefaults: defaults)
+        let fixedNow = Date(timeIntervalSince1970: 1_760_000_000)
+
+        let store = UsageStore(
+            settings: settings,
+            providers: [],
+            activeAgentMonitor: NoopActiveAgentMonitor(),
+            nowProvider: { fixedNow }
+        )
+
+        store.injectSnapshotsForPreview(
+            PreviewDataFactory.snapshots(now: fixedNow),
+            activeAgents: PreviewDataFactory.activeAgents(now: fixedNow),
+            lastUpdatedAt: fixedNow
+        )
+
+        #expect(store.overallHealth == .live)
+        #expect(store.snapshot(for: .antigravity).source == .liveCLI)
+        #expect(store.snapshot(for: .codex).source == .liveAPI)
+        #expect(store.snapshot(for: .claude).source == .liveAPI)
+        #expect(store.activeAgents.totalRunning == 4)
+
+        let allStats = store.aggregatedStats
+        #expect(allStats.timeRange == .thirtyDays)
+        #expect(allStats.contributionGrid.count == 30)
+        #expect(allStats.totalTokens > 0)
+        #expect(!allStats.mostUsedModels.isEmpty)
+        #expect(!allStats.mostEditedProjects.isEmpty)
+
+        store.statsTimeRange = .sevenDays
+        store.statsProviderFilter = .claude
+        let claude7d = store.aggregatedStats
+        #expect(claude7d.contributionGrid.count == 7)
+        #expect(claude7d.mostUsedProvider == .claude)
+        #expect(claude7d.totalTokens < allStats.totalTokens)
+    }
+
+    @Test("refreshActiveAgents updates running counts independently")
+    @MainActor
+    func refreshActiveAgentsUpdatesCount() async {
+        let defaults = makeIsolatedDefaults()
+        let settings = AppSettings(userDefaults: defaults)
+        let fixedNow = Date(timeIntervalSince1970: 1_760_000_000)
+
+        let monitor = ScriptedActiveAgentMonitor(
+            snapshot: ActiveAgentSnapshot(perProvider: [.codex: 1], sampledAt: fixedNow)
+        )
+        let store = UsageStore(
+            settings: settings,
+            providers: [],
+            activeAgentMonitor: monitor,
+            nowProvider: { fixedNow }
+        )
+
+        await store.refreshActiveAgents()
+        #expect(store.activeAgents.totalRunning == 1)
+
+        monitor.setSnapshot(ActiveAgentSnapshot(perProvider: [.codex: 2, .claude: 3], sampledAt: fixedNow))
+        await store.refreshActiveAgents()
+        #expect(store.activeAgents.totalRunning == 5)
+        #expect(store.activeAgents.count(for: .claude) == 3)
+    }
+
+    @Test("AppSettings persists preferences and handles LaunchAtLoginController")
+    @MainActor
+    func appSettingsPersistence() {
+        let defaults = makeIsolatedDefaults()
+        let loginController = FakeLaunchAtLoginController(isAvailable: true, isEnabled: false)
+
+        let settings = AppSettings(userDefaults: defaults, launchAtLoginController: loginController)
+        #expect(settings.menuBarDisplayMode == .iconAndBars)
+        #expect(settings.percentageDisplayMode == .used)
+        #expect(settings.refreshCadence == .fiveMinutes)
+        #expect(settings.orderedEnabledProviders == [.antigravity, .codex, .claude])
+
+        settings.menuBarDisplayMode = .compactPercentages
+        settings.percentageDisplayMode = .remaining
+        settings.refreshCadence = .oneMinute
+        settings.setProvider(.codex, enabled: false)
+        settings.setCLIPathOverride("/opt/custom/agy", for: .antigravity)
+        settings.setLaunchAtLogin(true)
+
+        #expect(settings.launchAtLoginEnabled == true)
+        #expect(settings.launchAtLoginError == nil)
+
+        // Reload from same UserDefaults suite.
+        let reloaded = AppSettings(userDefaults: defaults, launchAtLoginController: loginController)
+        #expect(reloaded.menuBarDisplayMode == .compactPercentages)
+        #expect(reloaded.percentageDisplayMode == .remaining)
+        #expect(reloaded.refreshCadence == .oneMinute)
+        #expect(reloaded.orderedEnabledProviders == [.antigravity, .claude])
+        #expect(reloaded.cliPathOverride(for: .antigravity) == "/opt/custom/agy")
+
+        // Unavailable launch controller surfaces friendly message without crashing.
+        let nonBundled = AppSettings(
+            userDefaults: makeIsolatedDefaults(),
+            launchAtLoginController: NoopLaunchAtLoginController(isAvailable: false)
+        )
+        nonBundled.setLaunchAtLogin(true)
+        #expect(nonBundled.launchAtLoginEnabled == false)
+        #expect(nonBundled.launchAtLoginError?.contains("Runway.app") == true)
+    }
+
+    @Test("currentCLIPathOverride is thread-safe from nonisolated contexts and tracks updates")
+    @MainActor
+    func currentCLIPathOverrideMirror() async {
+        let defaults = makeIsolatedDefaults()
+        let settings = AppSettings(userDefaults: defaults)
+
+        #expect(settings.currentCLIPathOverride(for: .antigravity) == nil)
+
+        settings.setCLIPathOverride("  /opt/custom/bin/agy  ", for: .antigravity)
+        let readFromBackground = await Task.detached {
+            settings.currentCLIPathOverride(for: .antigravity)
+        }.value
+        #expect(readFromBackground == "/opt/custom/bin/agy")
+
+        // Reloading from UserDefaults also populates the nonisolated mirror in init.
+        let reloaded = AppSettings(userDefaults: defaults)
+        let reloadedRead = await Task.detached {
+            reloaded.currentCLIPathOverride(for: .antigravity)
+        }.value
+        #expect(reloadedRead == "/opt/custom/bin/agy")
+
+        // Clearing via whitespace removes the override from the mirror.
+        settings.setCLIPathOverride("   ", for: .antigravity)
+        let clearedRead = await Task.detached {
+            settings.currentCLIPathOverride(for: .antigravity)
+        }.value
+        #expect(clearedRead == nil)
+    }
+}
+
+private final class SendableDateBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Date
+
+    init(_ value: Date) { self.value = value }
+
+    func get() -> Date {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ newValue: Date) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+}

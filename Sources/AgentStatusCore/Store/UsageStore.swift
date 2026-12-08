@@ -1,0 +1,262 @@
+import Foundation
+import Observation
+
+public enum OverallHealth: Sendable, Equatable {
+    case live
+    case stale
+    case offline
+    case loading
+}
+
+private final class CancellableTaskBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<Void, Never>?
+
+    func replace(with newTask: Task<Void, Never>?) {
+        lock.lock()
+        let old = task
+        task = newTask
+        lock.unlock()
+        old?.cancel()
+    }
+
+    func cancel() {
+        replace(with: nil)
+    }
+}
+
+@Observable
+@MainActor
+public final class UsageStore {
+    public let settings: AppSettings
+
+    @ObservationIgnored private let providers: [ProviderID: any UsageProvider]
+    @ObservationIgnored private let activeAgentMonitor: any ActiveAgentMonitoring
+    @ObservationIgnored private let nowProvider: @Sendable () -> Date
+    @ObservationIgnored private let activeAgentPollIntervalSeconds: TimeInterval
+    @ObservationIgnored private let autoRefreshBox = CancellableTaskBox()
+    @ObservationIgnored private let activeAgentPollBox = CancellableTaskBox()
+
+    public private(set) var snapshots: [ProviderID: ProviderUsageSnapshot] = [:]
+    public private(set) var activeAgents: ActiveAgentSnapshot = .empty()
+    public private(set) var isRefreshing: Bool = false
+    public private(set) var refreshingProviders: Set<ProviderID> = []
+    public private(set) var lastUpdatedAt: Date?
+
+    public var statsTimeRange: StatsTimeRange = .thirtyDays
+    public var statsProviderFilter: StatsProviderFilter = .all
+
+    public init(
+        settings: AppSettings,
+        providers: [any UsageProvider]? = nil,
+        activeAgentMonitor: (any ActiveAgentMonitoring)? = nil,
+        activeAgentPollIntervalSeconds: TimeInterval = 10.0,
+        nowProvider: @escaping @Sendable () -> Date = Date.init
+    ) {
+        self.settings = settings
+        self.activeAgentMonitor = activeAgentMonitor ?? MacActiveAgentMonitor()
+        self.activeAgentPollIntervalSeconds = max(1.0, activeAgentPollIntervalSeconds)
+        self.nowProvider = nowProvider
+
+        let resolvedProviders: [any UsageProvider] = providers ?? [
+            AntigravityProvider(overrideCLIPathProvider: { [weak settings] in
+                settings?.currentCLIPathOverride(for: .antigravity)
+            }),
+            CodexProvider(),
+            ClaudeProvider()
+        ]
+        var map: [ProviderID: any UsageProvider] = [:]
+        for provider in resolvedProviders {
+            map[provider.id] = provider
+        }
+        self.providers = map
+    }
+
+    deinit {
+        autoRefreshBox.cancel()
+        activeAgentPollBox.cancel()
+    }
+
+    public var orderedSnapshots: [ProviderUsageSnapshot] {
+        settings.orderedEnabledProviders.map { snapshot(for: $0) }
+    }
+
+    public func snapshot(for provider: ProviderID) -> ProviderUsageSnapshot {
+        if let existing = snapshots[provider] {
+            return existing
+        }
+        return ProviderUsageSnapshot.loading(provider: provider, now: nowProvider())
+    }
+
+    public var aggregatedStats: AggregatedUsageStats {
+        UsageAnalyticsAggregator.aggregate(
+            snapshots: orderedSnapshots,
+            timeRange: statsTimeRange,
+            providerFilter: statsProviderFilter,
+            now: nowProvider()
+        )
+    }
+
+    public var overallHealth: OverallHealth {
+        let active = orderedSnapshots
+        guard !active.isEmpty else { return .offline }
+
+        if active.allSatisfy({ $0.status.isLoading }) {
+            return .loading
+        }
+        if active.contains(where: { $0.status.isStale }) {
+            return .stale
+        }
+        if active.contains(where: { $0.status.isHealthyOrActive }) {
+            return .live
+        }
+        return .offline
+    }
+
+    public func refreshAll() async {
+        let targetIDs = settings.orderedEnabledProviders
+        let targetProviders: [any UsageProvider] = targetIDs.compactMap { providers[$0] }
+
+        isRefreshing = true
+        refreshingProviders.formUnion(targetIDs)
+        defer {
+            refreshingProviders.subtract(targetIDs)
+            isRefreshing = !refreshingProviders.isEmpty
+        }
+
+        let now = nowProvider()
+        let monitor = activeAgentMonitor
+
+        async let sampledAgents = monitor.sampleActiveAgents(now: now)
+
+        let fetched: [ProviderUsageSnapshot] = await withTaskGroup(
+            of: ProviderUsageSnapshot.self,
+            returning: [ProviderUsageSnapshot].self
+        ) { group in
+            for provider in targetProviders {
+                group.addTask {
+                    await provider.fetchSnapshot(now: now)
+                }
+            }
+            var results: [ProviderUsageSnapshot] = []
+            for await snapshot in group {
+                results.append(snapshot)
+            }
+            return results
+        }
+
+        for incoming in fetched {
+            applyIncomingSnapshot(incoming)
+        }
+        activeAgents = await sampledAgents
+        lastUpdatedAt = now
+    }
+
+    public func refresh(provider providerID: ProviderID) async {
+        guard let provider = providers[providerID] else { return }
+
+        refreshingProviders.insert(providerID)
+        isRefreshing = true
+        defer {
+            refreshingProviders.remove(providerID)
+            isRefreshing = !refreshingProviders.isEmpty
+        }
+
+        let now = nowProvider()
+        let incoming = await provider.fetchSnapshot(now: now)
+        applyIncomingSnapshot(incoming)
+        lastUpdatedAt = now
+    }
+
+    public func refreshActiveAgents() async {
+        let now = nowProvider()
+        activeAgents = await activeAgentMonitor.sampleActiveAgents(now: now)
+    }
+
+    /// Injects deterministic snapshots for headless `--render-preview` CLI captures and unit tests.
+    public func injectSnapshotsForPreview(
+        _ previewSnapshots: [ProviderUsageSnapshot],
+        activeAgents: ActiveAgentSnapshot? = nil,
+        lastUpdatedAt: Date? = nil
+    ) {
+        var map: [ProviderID: ProviderUsageSnapshot] = [:]
+        for item in previewSnapshots {
+            map[item.provider] = item
+        }
+        self.snapshots = map
+        if let activeAgents {
+            self.activeAgents = activeAgents
+        }
+        self.lastUpdatedAt = lastUpdatedAt ?? previewSnapshots.map(\.fetchedAt).max() ?? nowProvider()
+    }
+
+    public func startAutoRefresh() {
+        restartAutoRefresh()
+        startActiveAgentPolling()
+    }
+
+    public func stopAutoRefresh() {
+        autoRefreshBox.cancel()
+        activeAgentPollBox.cancel()
+    }
+
+    public func restartAutoRefresh() {
+        guard let interval = settings.refreshCadence.interval, interval > 0 else {
+            autoRefreshBox.cancel()
+            return
+        }
+
+        let sleepNanos = UInt64(interval * 1_000_000_000)
+        let task = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(nanoseconds: sleepNanos)
+                } catch {
+                    break
+                }
+                guard !Task.isCancelled, let self else { break }
+                await self.refreshAll()
+            }
+        }
+        autoRefreshBox.replace(with: task)
+    }
+
+    public func startActiveAgentPolling() {
+        let sleepNanos = UInt64(activeAgentPollIntervalSeconds * 1_000_000_000)
+        let task = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(nanoseconds: sleepNanos)
+                } catch {
+                    break
+                }
+                guard !Task.isCancelled, let self else { break }
+                await self.refreshActiveAgents()
+            }
+        }
+        activeAgentPollBox.replace(with: task)
+    }
+
+    private func applyIncomingSnapshot(_ incoming: ProviderUsageSnapshot) {
+        let previous = snapshots[incoming.provider]
+        snapshots[incoming.provider] = Self.merge(incoming: incoming, previous: previous)
+    }
+
+    static func merge(
+        incoming: ProviderUsageSnapshot,
+        previous: ProviderUsageSnapshot?
+    ) -> ProviderUsageSnapshot {
+        guard let previous, previous.hasUsableContent else {
+            return incoming
+        }
+
+        switch incoming.status {
+        case .unavailable(let reason):
+            return previous.markedStale(reason: reason)
+        case .stale(let reason) where !incoming.hasUsableContent:
+            return previous.markedStale(reason: reason)
+        default:
+            return incoming
+        }
+    }
+}
