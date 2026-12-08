@@ -1,0 +1,1075 @@
+import Foundation
+import Testing
+@testable import AgentStatusCore
+
+// MARK: - Offline Test Doubles
+
+private final class MockHTTPClient: HTTPClient, @unchecked Sendable {
+    struct Response: Sendable {
+        let data: Data
+        let statusCode: Int
+        let headers: [String: String]
+        let error: (any Error)?
+
+        static func json(
+            _ body: String,
+            statusCode: Int = 200,
+            headers: [String: String] = [:]
+        ) -> Response {
+            Response(data: Data(body.utf8), statusCode: statusCode, headers: headers, error: nil)
+        }
+
+        static func failure(_ error: any Error) -> Response {
+            Response(data: Data(), statusCode: 0, headers: [:], error: error)
+        }
+    }
+
+    private let lock = NSLock()
+    private var responses: [Response]
+    private var recordedRequests: [URLRequest] = []
+
+    init(responses: [Response] = []) {
+        self.responses = responses
+    }
+
+    var requests: [URLRequest] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedRequests
+    }
+
+    var requestCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedRequests.count
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let next: Response = {
+            lock.lock()
+            defer { lock.unlock() }
+            recordedRequests.append(request)
+            if responses.isEmpty {
+                return Response.failure(URLError(.cannotConnectToHost))
+            }
+            if responses.count == 1 {
+                return responses[0]
+            }
+            return responses.removeFirst()
+        }()
+
+        if let error = next.error {
+            throw error
+        }
+
+        let url = request.url ?? URL(string: "https://api.anthropic.com/api/oauth/usage")!
+        let http = HTTPURLResponse(
+            url: url,
+            statusCode: next.statusCode,
+            httpVersion: "HTTP/1.1",
+            headerFields: next.headers
+        )!
+        return (next.data, http)
+    }
+}
+
+private final class MockKeychainReader: KeychainReading, @unchecked Sendable {
+    enum Outcome: Sendable {
+        case data(Data?)
+        case error(any Error)
+    }
+
+    private let lock = NSLock()
+    private var outcomes: [Outcome]
+    private var recordedCalls: [(service: String, account: String?)] = []
+
+    init(outcomes: [Outcome] = [.data(nil)]) {
+        self.outcomes = outcomes
+    }
+
+    convenience init(json: String) {
+        self.init(outcomes: [.data(Data(json.utf8))])
+    }
+
+    convenience init(error: any Error) {
+        self.init(outcomes: [.error(error)])
+    }
+
+    var callCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedCalls.count
+    }
+
+    var calls: [(service: String, account: String?)] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedCalls
+    }
+
+    func readGenericPassword(service: String, account: String?) throws -> Data? {
+        let outcome: Outcome = {
+            lock.lock()
+            defer { lock.unlock() }
+            recordedCalls.append((service, account))
+            if outcomes.isEmpty {
+                return .data(nil)
+            }
+            if outcomes.count == 1 {
+                return outcomes[0]
+            }
+            return outcomes.removeFirst()
+        }()
+
+        switch outcome {
+        case .data(let data):
+            return data
+        case .error(let error):
+            throw error
+        }
+    }
+}
+
+private final class InMemoryFileSystem: FileSystemReading, @unchecked Sendable {
+    struct Entry: Sendable {
+        let data: Data
+        let modifiedAt: Date
+    }
+
+    let homeDirectory: URL
+    private let lock = NSLock()
+    private var files: [String: Entry] = [:]
+    private var recordedListFilesCalls: [(url: URL, ext: String?, modifiedSince: Date?, maxFiles: Int)] = []
+
+    init(homeDirectory: URL = URL(fileURLWithPath: "/Users/testuser", isDirectory: true)) {
+        self.homeDirectory = homeDirectory
+    }
+
+    func addFile(relativePath: String, content: String, modifiedAt: Date = Date()) {
+        let url = homeDirectory.appendingPathComponent(relativePath)
+        lock.lock()
+        files[url.standardizedFileURL.path] = Entry(data: Data(content.utf8), modifiedAt: modifiedAt)
+        lock.unlock()
+    }
+
+    var lastListFilesMaxFiles: Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedListFilesCalls.last?.maxFiles
+    }
+
+    func readData(at url: URL) throws -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = files[url.standardizedFileURL.path] else {
+            throw CocoaError(.fileReadNoSuchFile)
+        }
+        return entry.data
+    }
+
+    func fileExists(at url: URL) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return files[url.standardizedFileURL.path] != nil
+    }
+
+    func modificationDate(at url: URL) -> Date? {
+        lock.lock()
+        defer { lock.unlock() }
+        return files[url.standardizedFileURL.path]?.modifiedAt
+    }
+
+    func listFiles(
+        under url: URL,
+        matchingExtension ext: String?,
+        modifiedSince: Date?,
+        maxFiles: Int
+    ) -> [URL] {
+        lock.lock()
+        recordedListFilesCalls.append((url, ext, modifiedSince, maxFiles))
+        let prefix = url.standardizedFileURL.path.hasSuffix("/")
+            ? url.standardizedFileURL.path
+            : url.standardizedFileURL.path + "/"
+        let targetExt = ext?.lowercased()
+
+        var matched: [(URL, Date)] = []
+        for (path, entry) in files {
+            guard path.hasPrefix(prefix) else { continue }
+            let fileURL = URL(fileURLWithPath: path)
+            if let targetExt, fileURL.pathExtension.lowercased() != targetExt {
+                continue
+            }
+            if let modifiedSince, entry.modifiedAt < modifiedSince {
+                continue
+            }
+            matched.append((fileURL, entry.modifiedAt))
+        }
+        lock.unlock()
+
+        matched.sort { $0.1 > $1.1 }
+        if maxFiles > 0 && matched.count > maxFiles {
+            return Array(matched.prefix(maxFiles).map(\.0))
+        }
+        return matched.map(\.0)
+    }
+}
+
+// MARK: - Fixtures
+
+private enum ClaudeTestFixtures {
+    /// 2026-04-11T18:00:00Z (midday UTC — same calendar day across US/EU timezones)
+    static let fixedNow = Date(timeIntervalSince1970: 1_775_930_400)
+
+    static func credentialsJSON(
+        accessToken: String = "sk-ant-oat01-test-token",
+        expiresAt: Double = 1_775_966_400_000, // fixedNow + 10h in ms
+        subscriptionType: String? = "max",
+        rateLimitTier: String? = "default_claude_max_5x"
+    ) -> String {
+        let subPart = subscriptionType.map { "\"subscriptionType\": \"\($0)\"," } ?? ""
+        let tierPart = rateLimitTier.map { "\"rateLimitTier\": \"\($0)\"," } ?? ""
+        return """
+        {
+          "claudeAiOauth": {
+            "accessToken": "\(accessToken)",
+            \(subPart)
+            \(tierPart)
+            "expiresAt": \(Int64(expiresAt))
+          }
+        }
+        """
+    }
+
+    static let liveUsageJSON = """
+    {
+      "five_hour": {
+        "utilization": 33.0,
+        "resets_at": "2026-04-11T21:00:00.528743+00:00"
+      },
+      "seven_day": {
+        "utilization": 13.0,
+        "resets_at": "2026-04-17T00:59:59.951713+00:00"
+      },
+      "seven_day_opus": null,
+      "seven_day_sonnet": {
+        "utilization": 1.0,
+        "resets_at": "2026-04-16T03:00:00.951719+00:00"
+      },
+      "extra_usage": {
+        "is_enabled": true,
+        "monthly_limit": 50.0,
+        "used_credits": 12.5,
+        "utilization": 25.0
+      }
+    }
+    """
+}
+
+// MARK: - ClaudeProvider Tests
+
+@Suite("ClaudeProvider")
+struct ClaudeProviderTests {
+    @Test("Zero-arg initializer compiles cleanly and reports claude ID")
+    func zeroArgInitializer() {
+        let provider = ClaudeProvider()
+        #expect(provider.id == .claude)
+    }
+
+    @Test("Fetches live OAuth usage, sends required headers, maps windows/breakdowns/extraCredits, and attaches localStats")
+    func liveUsageFetchAndMapping() async {
+        let http = MockHTTPClient(responses: [.json(ClaudeTestFixtures.liveUsageJSON)])
+        let keychain = MockKeychainReader(json: ClaudeTestFixtures.credentialsJSON())
+        let fs = InMemoryFileSystem()
+        fs.addFile(
+            relativePath: ".claude/projects/demo/session-1.jsonl",
+            content: """
+            {"type":"assistant","sessionId":"s1","timestamp":"2026-04-11T17:30:00.000Z","message":{"model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":1000,"output_tokens":250,"cache_read_input_tokens":500,"cache_creation_input_tokens":100}}}
+            """,
+            modifiedAt: ClaudeTestFixtures.fixedNow.addingTimeInterval(-1800)
+        )
+
+        let provider = ClaudeProvider(
+            httpClient: http,
+            keychain: keychain,
+            fileSystem: fs,
+            homeDirectory: fs.homeDirectory
+        )
+
+        let snapshot = await provider.fetchSnapshot(now: ClaudeTestFixtures.fixedNow)
+
+        // Verify request URL and headers
+        #expect(http.requestCount == 1)
+        let req = try! #require(http.requests.first)
+        #expect(req.url?.absoluteString == "https://api.anthropic.com/api/oauth/usage")
+        #expect(req.httpMethod == "GET")
+        #expect(req.value(forHTTPHeaderField: "Authorization") == "Bearer sk-ant-oat01-test-token")
+        #expect(req.value(forHTTPHeaderField: "anthropic-beta") == "oauth-2025-04-20")
+        #expect(req.value(forHTTPHeaderField: "Accept") == "application/json")
+        #expect(req.value(forHTTPHeaderField: "User-Agent") == "claude-code/2.1.0")
+
+        // Verify Keychain query parameters
+        #expect(keychain.calls.count == 1)
+        #expect(keychain.calls.first?.service == "Claude Code-credentials")
+        #expect(keychain.calls.first?.account == nil)
+
+        // Verify snapshot fields
+        #expect(snapshot.provider == .claude)
+        #expect(snapshot.status == .healthy)
+        #expect(snapshot.source == .liveAPI)
+        #expect(snapshot.planName == "Max")
+        #expect(snapshot.fetchedAt == ClaudeTestFixtures.fixedNow)
+
+        let primary = try! #require(snapshot.primaryWindow)
+        #expect(primary.id == "five_hour")
+        #expect(primary.label == "5-Hour Session")
+        #expect(primary.usedPercent == 33.0)
+        #expect(primary.windowDurationSeconds == 18_000)
+        #expect(primary.resetsAt != nil)
+        #expect(primary.isLimitReached == false)
+
+        let secondary = try! #require(snapshot.secondaryWindow)
+        #expect(secondary.id == "seven_day")
+        #expect(secondary.label == "7-Day Weekly")
+        #expect(secondary.usedPercent == 13.0)
+        #expect(secondary.windowDurationSeconds == 604_800)
+        #expect(secondary.resetsAt != nil)
+
+        // Only non-null model breakdowns included (seven_day_opus is null)
+        #expect(snapshot.modelBreakdowns.count == 1)
+        #expect(snapshot.modelBreakdowns.first?.id == "seven_day_sonnet")
+        #expect(snapshot.modelBreakdowns.first?.usedPercent == 1.0)
+        #expect(snapshot.modelBreakdowns.first?.resetsAt != nil)
+
+        // Extra credits mapped
+        let extra = try! #require(snapshot.extraCredits)
+        #expect(extra.isEnabled == true)
+        #expect(extra.limitAmount == 50.0)
+        #expect(extra.usedAmount == 12.5)
+        #expect(extra.utilizationPercent == 25.0)
+        #expect(extra.balanceAmount == 37.5)
+
+        // Local stats attached to live snapshot
+        let local = try! #require(snapshot.localStats)
+        #expect(local.sessionsToday == 1)
+        #expect(local.totalTokensToday == 1850)
+    }
+
+    @Test("Maps non-null seven_day_opus and classifies warning/critical thresholds")
+    func opusBreakdownAndCriticalStatus() async {
+        let body = """
+        {
+          "five_hour": { "utilization": 94.5, "resets_at": "2026-04-11T20:00:00Z" },
+          "seven_day": { "utilization": 76.0, "resets_at": "2026-04-17T00:00:00Z" },
+          "seven_day_opus": { "utilization": 82.0, "resets_at": "2026-04-17T00:00:00Z" },
+          "seven_day_sonnet": { "utilization": 45.0, "resets_at": "2026-04-16T00:00:00Z" },
+          "extra_usage": { "is_enabled": false, "monthly_limit": null, "used_credits": null, "utilization": null }
+        }
+        """
+        let http = MockHTTPClient(responses: [.json(body)])
+        let keychain = MockKeychainReader(json: ClaudeTestFixtures.credentialsJSON(subscriptionType: "pro"))
+        let fs = InMemoryFileSystem()
+
+        let provider = ClaudeProvider(
+            httpClient: http,
+            keychain: keychain,
+            fileSystem: fs,
+            homeDirectory: fs.homeDirectory
+        )
+
+        let snapshot = await provider.fetchSnapshot(now: ClaudeTestFixtures.fixedNow)
+        #expect(snapshot.status == .critical)
+        #expect(snapshot.planName == "Pro")
+        #expect(snapshot.modelBreakdowns.count == 2)
+        #expect(snapshot.modelBreakdowns.map(\.id).contains("seven_day_opus"))
+        #expect(snapshot.modelBreakdowns.map(\.id).contains("seven_day_sonnet"))
+        #expect(snapshot.extraCredits?.isEnabled == false)
+    }
+
+    @Test("Falls back from Keychain denial to ~/.claude/.credentials.json without re-prompting Keychain")
+    func keychainDenialFallsBackToCredentialsFileWithoutLooping() async {
+        let http = MockHTTPClient(responses: [.json(ClaudeTestFixtures.liveUsageJSON)])
+        let keychain = MockKeychainReader(error: KeychainError.accessDenied(-128))
+        let fs = InMemoryFileSystem()
+        fs.addFile(
+            relativePath: ".claude/.credentials.json",
+            content: ClaudeTestFixtures.credentialsJSON(
+                accessToken: "sk-ant-file-fallback-token",
+                expiresAt: ClaudeTestFixtures.fixedNow.addingTimeInterval(1800).timeIntervalSince1970, // seconds
+                subscriptionType: "team"
+            )
+        )
+
+        let provider = ClaudeProvider(
+            httpClient: http,
+            keychain: keychain,
+            fileSystem: fs,
+            homeDirectory: fs.homeDirectory
+        )
+
+        let snap1 = await provider.fetchSnapshot(now: ClaudeTestFixtures.fixedNow)
+        #expect(snap1.source == .liveAPI)
+        #expect(snap1.planName == "Team")
+        #expect(http.requests.first?.value(forHTTPHeaderField: "Authorization") == "Bearer sk-ant-file-fallback-token")
+        #expect(keychain.callCount == 1)
+
+        // Advance past expiresAt so token cache expires; Keychain must NOT be queried again after denial
+        let later = ClaudeTestFixtures.fixedNow.addingTimeInterval(3600)
+        let snap2 = await provider.fetchSnapshot(now: later)
+        #expect(snap2.source == .liveAPI)
+        #expect(keychain.callCount == 1)
+    }
+
+    @Test("Parses expiresAt in both milliseconds (> 1e12) and seconds (<= 1e12) for token caching")
+    func expiresAtMillisecondsAndSeconds() async {
+        let now = ClaudeTestFixtures.fixedNow
+        let expMs = now.addingTimeInterval(600).timeIntervalSince1970 * 1000.0
+        let expSec = now.addingTimeInterval(600).timeIntervalSince1970
+
+        #expect(abs(ClaudeProvider.parseExpiresAt(expMs).timeIntervalSince1970 - expSec) < 0.001)
+        #expect(abs(ClaudeProvider.parseExpiresAt(expSec).timeIntervalSince1970 - expSec) < 0.001)
+
+        // Verify in-memory caching honors millisecond expiresAt
+        let keychainMs = MockKeychainReader(outcomes: [
+            .data(Data(ClaudeTestFixtures.credentialsJSON(accessToken: "tok-1", expiresAt: expMs).utf8)),
+            .data(Data(ClaudeTestFixtures.credentialsJSON(accessToken: "tok-2", expiresAt: expMs + 3_600_000).utf8))
+        ])
+        let http = MockHTTPClient(responses: [.json(ClaudeTestFixtures.liveUsageJSON)])
+        let fs = InMemoryFileSystem()
+        let provider = ClaudeProvider(
+            httpClient: http,
+            keychain: keychainMs,
+            fileSystem: fs,
+            homeDirectory: fs.homeDirectory
+        )
+
+        _ = await provider.fetchSnapshot(now: now)
+        #expect(keychainMs.callCount == 1)
+        #expect(http.requests.last?.value(forHTTPHeaderField: "Authorization") == "Bearer tok-1")
+
+        // Before expiry: uses cached token, no second Keychain call
+        _ = await provider.fetchSnapshot(now: now.addingTimeInterval(300))
+        #expect(keychainMs.callCount == 1)
+        #expect(http.requests.last?.value(forHTTPHeaderField: "Authorization") == "Bearer tok-1")
+
+        // After expiry: re-reads Keychain and picks up new token
+        _ = await provider.fetchSnapshot(now: now.addingTimeInterval(601))
+        #expect(keychainMs.callCount == 2)
+        #expect(http.requests.last?.value(forHTTPHeaderField: "Authorization") == "Bearer tok-2")
+    }
+
+    @Test("Handles HTTP 401 and 403 as unauthenticated while preserving localStats and invalidating token cache")
+    func handles401And403WithLocalStats() async {
+        let http = MockHTTPClient(responses: [
+            .json("{\"error\":\"unauthorized\"}", statusCode: 401),
+            .json("{\"error\":\"forbidden\"}", statusCode: 403)
+        ])
+        let keychain = MockKeychainReader(json: ClaudeTestFixtures.credentialsJSON())
+        let fs = InMemoryFileSystem()
+        fs.addFile(
+            relativePath: ".claude/stats-cache.json",
+            content: """
+            {
+              "totalSessions": 12,
+              "totalMessages": 240,
+              "lastUpdated": "2026-04-11T17:00:00Z",
+              "dailyActivity": [
+                { "date": "2026-04-11", "sessionCount": 2, "messageCount": 35, "totalTokens": 45000 }
+              ],
+              "modelUsage": {
+                "claude-sonnet-4-5-20250929": {
+                  "inputTokens": 30000,
+                  "outputTokens": 10000,
+                  "cacheReadInputTokens": 4000,
+                  "cacheCreationInputTokens": 1000,
+                  "totalRequests": 20
+                }
+              }
+            }
+            """,
+            modifiedAt: ClaudeTestFixtures.fixedNow
+        )
+
+        let provider = ClaudeProvider(
+            httpClient: http,
+            keychain: keychain,
+            fileSystem: fs,
+            homeDirectory: fs.homeDirectory
+        )
+
+        let snap401 = await provider.fetchSnapshot(now: ClaudeTestFixtures.fixedNow)
+        #expect(snap401.status == .unauthenticated(hint: ProviderID.claude.signInHint))
+        #expect(snap401.source == .localLogs)
+        #expect(snap401.localStats != nil)
+        #expect(snap401.localStats?.sessionsToday == 2)
+        #expect(keychain.callCount == 1)
+
+        // Token cache must have been invalidated on 401 so 403 call re-checks Keychain
+        let snap403 = await provider.fetchSnapshot(now: ClaudeTestFixtures.fixedNow.addingTimeInterval(10))
+        #expect(snap403.status == .unauthenticated(hint: ProviderID.claude.signInHint))
+        #expect(snap403.localStats != nil)
+        #expect(keychain.callCount == 2)
+    }
+
+    @Test("Handles HTTP 429 by marking stale with Retry-After, retaining prior live snapshot, and honoring backoff window")
+    func handles429WithRetryAfter() async {
+        let http = MockHTTPClient(responses: [
+            .json(ClaudeTestFixtures.liveUsageJSON, statusCode: 200),
+            .json("{\"error\":\"rate_limited\"}", statusCode: 429, headers: ["Retry-After": "120"]),
+            .json(ClaudeTestFixtures.liveUsageJSON, statusCode: 200)
+        ])
+        let keychain = MockKeychainReader(json: ClaudeTestFixtures.credentialsJSON())
+        let fs = InMemoryFileSystem()
+
+        let provider = ClaudeProvider(
+            httpClient: http,
+            keychain: keychain,
+            fileSystem: fs,
+            homeDirectory: fs.homeDirectory
+        )
+
+        let t1 = ClaudeTestFixtures.fixedNow
+        let liveSnap = await provider.fetchSnapshot(now: t1)
+        #expect(liveSnap.status == .healthy)
+        #expect(liveSnap.primaryWindow?.usedPercent == 33.0)
+
+        // Second call gets 429 with Retry-After: 120
+        let t2 = t1.addingTimeInterval(60)
+        let staleSnap = await provider.fetchSnapshot(now: t2)
+        guard case .stale(let reason) = staleSnap.status else {
+            Issue.record("Expected stale status on 429, got \(staleSnap.status)")
+            return
+        }
+        #expect(reason.contains("Retry-After") || reason.contains("120"))
+        #expect(staleSnap.source == .cached)
+        #expect(staleSnap.primaryWindow?.usedPercent == 33.0)
+        #expect(staleSnap.fetchedAt == t1)
+        #expect(http.requestCount == 2)
+
+        // Third call within Retry-After window (t2 + 30s) should NOT hit HTTP again
+        let t3 = t2.addingTimeInterval(30)
+        let throttledSnap = await provider.fetchSnapshot(now: t3)
+        #expect(throttledSnap.status.isStale)
+        #expect(throttledSnap.primaryWindow?.usedPercent == 33.0)
+        #expect(http.requestCount == 2)
+
+        // Fourth call after Retry-After expires (t2 + 125s) resumes live polling
+        let t4 = t2.addingTimeInterval(125)
+        let recoveredSnap = await provider.fetchSnapshot(now: t4)
+        #expect(recoveredSnap.status == .healthy)
+        #expect(recoveredSnap.source == .liveAPI)
+        #expect(http.requestCount == 3)
+    }
+
+    @Test("Network and decode errors fall back to localLogs when local stats exist, else unavailable")
+    func networkAndDecodeFallbackBehavior() async {
+        let keychain = MockKeychainReader(json: ClaudeTestFixtures.credentialsJSON())
+
+        // 1. Network error WITH local stats -> .localLogs
+        let fsWithStats = InMemoryFileSystem()
+        fsWithStats.addFile(
+            relativePath: ".claude/projects/app/s1.jsonl",
+            content: """
+            {"type":"assistant","timestamp":"2026-04-11T17:00:00Z","message":{"model":"claude-opus-4-6","usage":{"input_tokens":500,"output_tokens":200,"cache_read_input_tokens":300,"cache_creation_input_tokens":0}}}
+            """,
+            modifiedAt: ClaudeTestFixtures.fixedNow
+        )
+        let providerWithStats = ClaudeProvider(
+            httpClient: MockHTTPClient(responses: [.failure(URLError(.notConnectedToInternet))]),
+            keychain: keychain,
+            fileSystem: fsWithStats,
+            homeDirectory: fsWithStats.homeDirectory
+        )
+        let fallbackSnap = await providerWithStats.fetchSnapshot(now: ClaudeTestFixtures.fixedNow)
+        #expect(fallbackSnap.source == .localLogs)
+        #expect(fallbackSnap.status == .healthy)
+        #expect(fallbackSnap.localStats?.totalTokensLast7Days == 1000)
+        #expect(fallbackSnap.statusMessage != nil)
+
+        // 2. Malformed JSON WITHOUT local stats -> .unavailable
+        let fsEmpty = InMemoryFileSystem()
+        let providerNoStats = ClaudeProvider(
+            httpClient: MockHTTPClient(responses: [.json("not valid json {{{")]),
+            keychain: MockKeychainReader(json: ClaudeTestFixtures.credentialsJSON()),
+            fileSystem: fsEmpty,
+            homeDirectory: fsEmpty.homeDirectory
+        )
+        let unavailableSnap = await providerNoStats.fetchSnapshot(now: ClaudeTestFixtures.fixedNow)
+        #expect(unavailableSnap.source == .none)
+        #expect(unavailableSnap.status.isUnavailable)
+        #expect(unavailableSnap.localStats == nil)
+    }
+
+    @Test("Unauthenticated without credentials still attaches localStats when available")
+    func unauthenticatedFallbackWithLocalStats() async {
+        let http = MockHTTPClient(responses: [])
+        let keychain = MockKeychainReader(outcomes: [.data(nil)])
+        let fs = InMemoryFileSystem()
+        fs.addFile(
+            relativePath: ".claude/projects/repo/sessionA.jsonl",
+            content: """
+            {"type":"assistant","sessionId":"sess-A","timestamp":"2026-04-11T16:00:00Z","message":{"model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":2000,"output_tokens":500,"cache_read_input_tokens":1000,"cache_creation_input_tokens":500}}}
+            """,
+            modifiedAt: ClaudeTestFixtures.fixedNow
+        )
+
+        let provider = ClaudeProvider(
+            httpClient: http,
+            keychain: keychain,
+            fileSystem: fs,
+            homeDirectory: fs.homeDirectory
+        )
+
+        let snapshot = await provider.fetchSnapshot(now: ClaudeTestFixtures.fixedNow)
+        #expect(http.requestCount == 0)
+        #expect(snapshot.status == .unauthenticated(hint: ProviderID.claude.signInHint))
+        #expect(snapshot.source == .localLogs)
+        #expect(snapshot.localStats?.sessionsToday == 1)
+        #expect(snapshot.localStats?.totalTokensToday == 4000)
+    }
+
+    @Test("Parses ~/.claude/stats-cache.json with dictionary dailyActivity and snake_case modelUsage")
+    func parsesStatsCacheDictionaryFormat() async {
+        let fs = InMemoryFileSystem()
+        fs.addFile(
+            relativePath: ".claude/stats-cache.json",
+            content: """
+            {
+              "totalSessions": 20,
+              "totalMessages": 400,
+              "lastUpdated": "2026-04-11T17:45:00Z",
+              "dailyActivity": {
+                "2026-04-11": { "sessions": 3, "messageCount": 50, "totalTokens": 120000 },
+                "2026-04-09": { "sessionCount": 4, "messageCount": 70, "totalTokens": 200000 },
+                "2026-03-01": { "sessionCount": 9, "messageCount": 100, "totalTokens": 999999 }
+              },
+              "modelUsage": {
+                "claude-opus-4-6": {
+                  "input_tokens": 100000,
+                  "output_tokens": 25000,
+                  "cache_read_input_tokens": 40000,
+                  "cache_creation_input_tokens": 10000,
+                  "total_requests": 42
+                },
+                "claude-sonnet-4-5-20250929": {
+                  "inputTokens": 50000,
+                  "outputTokens": 15000,
+                  "cacheReadInputTokens": 20000,
+                  "cacheCreationInputTokens": 5000,
+                  "totalRequests": 30
+                }
+              }
+            }
+            """,
+            modifiedAt: ClaudeTestFixtures.fixedNow
+        )
+
+        let provider = ClaudeProvider(
+            httpClient: MockHTTPClient(responses: []),
+            keychain: MockKeychainReader(outcomes: [.data(nil)]),
+            fileSystem: fs,
+            homeDirectory: fs.homeDirectory
+        )
+
+        let snapshot = await provider.fetchSnapshot(now: ClaudeTestFixtures.fixedNow)
+        let stats = try! #require(snapshot.localStats)
+        #expect(stats.sessionsToday == 3)
+        // Only 2026-04-11 (3) + 2026-04-09 (4) are within last 7 days; 2026-03-01 is excluded
+        #expect(stats.sessionsLast7Days == 7)
+        #expect(stats.totalTokensToday == 120_000)
+        #expect(stats.inputTokensLast7Days == 150_000)
+        #expect(stats.outputTokensLast7Days == 40_000)
+        #expect(stats.cachedTokensLast7Days == 75_000)
+        #expect(stats.totalTokensLast7Days == 265_000)
+        #expect(stats.perModel.count == 2)
+        // Sorted by total tokens descending (opus 175k > sonnet 90k)
+        #expect(stats.perModel.first?.id == "claude-opus-4-6")
+        #expect(stats.perModel.first?.requestCount == 42)
+        #expect(stats.lastActivityAt != nil)
+    }
+
+    @Test("Scans bounded ~/.claude/projects/**/*.jsonl up to 90d (max 150 files) keeping 7d totals exact while populating 90d history")
+    func parsesProjectsJSONLBounded() async {
+        let now = ClaudeTestFixtures.fixedNow
+        let fs = InMemoryFileSystem()
+
+        // Today session with user line, malformed line, and 2 assistant lines across 2 models
+        fs.addFile(
+            relativePath: ".claude/projects/proj-a/session-today.jsonl",
+            content: """
+            {"type":"user","sessionId":"s-today","cwd":"/Users/testuser/Documents/proj-a","timestamp":"2026-04-11T15:00:00Z","message":{"content":"hi"}}
+            not-json-at-all
+            {"type":"assistant","sessionId":"s-today","timestamp":"2026-04-11T15:01:00.250Z","message":{"id":"msg_1","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":1000,"output_tokens":300,"cache_read_input_tokens":2000,"cache_creation_input_tokens":200}}}
+            {"type":"assistant","sessionId":"s-today","timestamp":"2026-04-11T16:30:00Z","message":{"id":"msg_2","model":"claude-opus-4-6","usage":{"input_tokens":4000,"output_tokens":1000,"cache_read_input_tokens":500,"cache_creation_input_tokens":500}}}
+            """,
+            modifiedAt: now.addingTimeInterval(-5400)
+        )
+
+        // 3 days ago session (inside 7d, not today)
+        fs.addFile(
+            relativePath: ".claude/projects/proj-b/session-3d.jsonl",
+            content: """
+            {"type":"assistant","sessionId":"s-3d","cwd":"/Users/testuser/Documents/proj-b","timestamp":"2026-04-08T12:00:00Z","message":{"id":"msg_3","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":2000,"output_tokens":500,"cache_read_input_tokens":1000,"cache_creation_input_tokens":0}}}
+            """,
+            modifiedAt: now.addingTimeInterval(-3 * 86_400)
+        )
+
+        // 20 days ago session (inside 90d history, outside 7d totals)
+        fs.addFile(
+            relativePath: ".claude/projects/proj-20d/session-20d.jsonl",
+            content: """
+            {"type":"assistant","sessionId":"s-20d","cwd":"/Users/testuser/Documents/proj-20d","timestamp":"2026-03-22T12:00:00Z","message":{"id":"msg_20d","model":"claude-haiku-4-5-20251001","usage":{"input_tokens":3000,"output_tokens":1000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}
+            """,
+            modifiedAt: now.addingTimeInterval(-20 * 86_400)
+        )
+
+        // 100 days ago session (outside 90d — excluded by modifiedSince)
+        fs.addFile(
+            relativePath: ".claude/projects/proj-old/session-old.jsonl",
+            content: """
+            {"type":"assistant","sessionId":"s-old","timestamp":"2026-01-01T12:00:00Z","message":{"id":"msg_old","model":"claude-opus-4-6","usage":{"input_tokens":999999,"output_tokens":999999}}}
+            """,
+            modifiedAt: now.addingTimeInterval(-100 * 86_400)
+        )
+
+        let provider = ClaudeProvider(
+            httpClient: MockHTTPClient(responses: []),
+            keychain: MockKeychainReader(outcomes: [.data(nil)]),
+            fileSystem: fs,
+            homeDirectory: fs.homeDirectory
+        )
+
+        let snapshot = await provider.fetchSnapshot(now: now)
+        let stats = try! #require(snapshot.localStats)
+
+        #expect(fs.lastListFilesMaxFiles == 150)
+        #expect(stats.sessionsToday == 1)
+        #expect(stats.sessionsLast7Days == 2)
+
+        // Today tokens: msg_1 (3500) + msg_2 (6000) = 9500
+        #expect(stats.totalTokensToday == 9500)
+        // 7d tokens strictly exclude 20d and 100d sessions: 9500 + msg_3 (3500) = 13000
+        #expect(stats.totalTokensLast7Days == 13_000)
+        #expect(stats.inputTokensLast7Days == 7000)
+        #expect(stats.outputTokensLast7Days == 1800)
+        #expect(stats.cachedTokensLast7Days == 4200)
+
+        // Per-model breakdown covers full 90d scanned history (excludes 100d):
+        // sonnet = 7000 (2 reqs), opus = 6000 (1 req), haiku = 4000 (1 req)
+        #expect(stats.perModel.count == 3)
+        #expect(stats.perModel[0].id == "claude-sonnet-4-5-20250929")
+        #expect(stats.perModel[0].totalTokens == 7000)
+        #expect(stats.perModel[0].requestCount == 2)
+        #expect(stats.perModel[1].id == "claude-opus-4-6")
+        #expect(stats.perModel[1].totalTokens == 6000)
+        #expect(stats.perModel[1].requestCount == 1)
+        #expect(stats.perModel[2].id == "claude-haiku-4-5-20251001")
+        #expect(stats.perModel[2].totalTokens == 4000)
+        #expect(stats.perModel[2].requestCount == 1)
+
+        // Daily activity includes 3 active days within 90d (2026-03-22, 2026-04-08, 2026-04-11)
+        #expect(stats.dailyActivity.map(\.id) == ["2026-03-22", "2026-04-08", "2026-04-11"])
+        #expect(stats.dailyActivity.first?.tokens == 4000)
+        #expect(stats.dailyActivity.last?.tokens == 9500)
+        #expect(stats.dailyActivity.last?.requests == 2)
+    }
+
+    @Test("Keychain nil or expired token falls back to fresher ~/.claude/.credentials.json")
+    func keychainNilAndExpiredFallbackToFile() async {
+        let now = ClaudeTestFixtures.fixedNow
+        let expiredMs = now.addingTimeInterval(-600).timeIntervalSince1970 * 1000.0
+        let freshSec = now.addingTimeInterval(3600).timeIntervalSince1970
+
+        let fs = InMemoryFileSystem()
+        fs.addFile(
+            relativePath: ".claude/.credentials.json",
+            content: ClaudeTestFixtures.credentialsJSON(
+                accessToken: "sk-ant-fresh-file-token",
+                expiresAt: freshSec,
+                subscriptionType: "enterprise"
+            )
+        )
+
+        // Case 1: Keychain returns nil
+        let httpNil = MockHTTPClient(responses: [.json(ClaudeTestFixtures.liveUsageJSON)])
+        let providerNil = ClaudeProvider(
+            httpClient: httpNil,
+            keychain: MockKeychainReader(outcomes: [.data(nil)]),
+            fileSystem: fs,
+            homeDirectory: fs.homeDirectory
+        )
+        let snap1 = await providerNil.fetchSnapshot(now: now)
+        #expect(snap1.source == .liveAPI)
+        #expect(snap1.planName == "Enterprise")
+        #expect(httpNil.requests.first?.value(forHTTPHeaderField: "Authorization") == "Bearer sk-ant-fresh-file-token")
+
+        // Case 2: Keychain returns expired token; file has fresher unexpired token
+        let httpExp = MockHTTPClient(responses: [.json(ClaudeTestFixtures.liveUsageJSON)])
+        let providerExp = ClaudeProvider(
+            httpClient: httpExp,
+            keychain: MockKeychainReader(json: ClaudeTestFixtures.credentialsJSON(
+                accessToken: "sk-ant-expired-keychain-token",
+                expiresAt: expiredMs,
+                subscriptionType: "pro"
+            )),
+            fileSystem: fs,
+            homeDirectory: fs.homeDirectory
+        )
+        let snap2 = await providerExp.fetchSnapshot(now: now)
+        #expect(snap2.source == .liveAPI)
+        #expect(snap2.planName == "Enterprise")
+        #expect(httpExp.requests.first?.value(forHTTPHeaderField: "Authorization") == "Bearer sk-ant-fresh-file-token")
+    }
+
+    @Test("HTTP 429 without Retry-After or prior snapshot returns stale with localStats attached")
+    func handles429WithoutRetryAfterOrPriorSnapshot() async {
+        let http = MockHTTPClient(responses: [
+            .json("{\"error\":\"rate_limited\"}", statusCode: 429)
+        ])
+        let keychain = MockKeychainReader(json: ClaudeTestFixtures.credentialsJSON())
+        let fs = InMemoryFileSystem()
+        fs.addFile(
+            relativePath: ".claude/projects/demo/s1.jsonl",
+            content: """
+            {"type":"assistant","timestamp":"2026-04-11T17:15:00Z","message":{"model":"claude-haiku-4-5-20251001","usage":{"input_tokens":400,"output_tokens":100}}}
+            """,
+            modifiedAt: ClaudeTestFixtures.fixedNow
+        )
+
+        let provider = ClaudeProvider(
+            httpClient: http,
+            keychain: keychain,
+            fileSystem: fs,
+            homeDirectory: fs.homeDirectory
+        )
+
+        let snap = await provider.fetchSnapshot(now: ClaudeTestFixtures.fixedNow)
+        guard case .stale(let reason) = snap.status else {
+            Issue.record("Expected stale status on 429, got \(snap.status)")
+            return
+        }
+        #expect(reason.contains("429"))
+        #expect(snap.source == .localLogs)
+        #expect(snap.localStats?.totalTokensToday == 500)
+    }
+
+    @Test("Deduplicates JSONL streaming chunks with identical message.id and merges with stats-cache.json")
+    func deduplicatesJSONLAndMergesWithStatsCache() async {
+        let now = ClaudeTestFixtures.fixedNow
+        let fs = InMemoryFileSystem()
+
+        fs.addFile(
+            relativePath: ".claude/stats-cache.json",
+            content: """
+            {
+              "totalSessions": 10,
+              "dailyActivity": [
+                { "date": "2026-04-11", "sessionCount": 4, "messageCount": 60 },
+                { "date": "2026-04-10", "sessionCount": 3, "messageCount": 40 }
+              ],
+              "dailyModelTokens": [
+                { "date": "2026-04-11", "tokensByModel": { "claude-sonnet-4-5-20250929": 25000 } }
+              ]
+            }
+            """,
+            modifiedAt: now
+        )
+
+        // Two streaming chunks for the same message.id "msg_stream": only final (larger) usage should count
+        fs.addFile(
+            relativePath: ".claude/projects/demo/stream.jsonl",
+            content: """
+            {"type":"assistant","sessionId":"s1","timestamp":"2026-04-11T17:00:00Z","message":{"id":"msg_stream","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":1000,"output_tokens":10,"cache_read_input_tokens":500,"cache_creation_input_tokens":0}}}
+            {"type":"assistant","sessionId":"s1","timestamp":"2026-04-11T17:00:02Z","message":{"id":"msg_stream","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":1000,"output_tokens":400,"cache_read_input_tokens":500,"cache_creation_input_tokens":0}}}
+            """,
+            modifiedAt: now
+        )
+
+        let provider = ClaudeProvider(
+            httpClient: MockHTTPClient(responses: []),
+            keychain: MockKeychainReader(outcomes: [.data(nil)]),
+            fileSystem: fs,
+            homeDirectory: fs.homeDirectory
+        )
+
+        let snap = await provider.fetchSnapshot(now: now)
+        let stats = try! #require(snap.localStats)
+
+        // Sessions merged via max(jsonl, cache): today = max(1, 4) = 4; 7d = max(1, 7) = 7
+        #expect(stats.sessionsToday == 4)
+        #expect(stats.sessionsLast7Days == 7)
+        // Today tokens merged via max(1900, 25000) = 25000
+        #expect(stats.totalTokensToday == 25_000)
+        // JSONL 7d exact tokens (deduplicated msg_stream = 1000 + 400 + 500 = 1900, 1 request)
+        #expect(stats.totalTokensLast7Days == 1900)
+        #expect(stats.perModel.count == 1)
+        #expect(stats.perModel.first?.requestCount == 1)
+        #expect(stats.perModel.first?.outputTokens == 400)
+    }
+
+    @Test("Merges multi-month stats-cache.json dailyActivity & dailyModelTokens with JSONL daily buckets without double counting")
+    func mergesDailyActivityFromStatsCacheAndJSONL() async {
+        let now = ClaudeTestFixtures.fixedNow
+        let fs = InMemoryFileSystem()
+
+        // stats-cache covers older history (Feb, Mar) + overlaps on Apr 11
+        fs.addFile(
+            relativePath: ".claude/stats-cache.json",
+            content: """
+            {
+              "totalSessions": 30,
+              "dailyActivity": [
+                { "date": "2026-02-14", "sessionCount": 2, "messageCount": 18, "totalTokens": 40000 },
+                { "date": "2026-03-20", "sessionCount": 3, "messageCount": 25 },
+                { "date": "2026-04-11", "sessionCount": 2, "messageCount": 12, "totalTokens": 5000 }
+              ],
+              "dailyModelTokens": [
+                { "date": "2026-03-20", "tokensByModel": { "claude-sonnet-4-5-20250929": 60000, "claude-opus-4-6": 15000 } }
+              ]
+            }
+            """,
+            modifiedAt: now
+        )
+
+        // JSONL has higher tokens on Apr 11 (12,000 > 5,000) and a JSONL-only day on Apr 10
+        fs.addFile(
+            relativePath: ".claude/projects/-Users-testuser-Documents-agentstatus/s-apr11.jsonl",
+            content: """
+            {"type":"assistant","sessionId":"s-apr11","cwd":"/Users/testuser/Documents/agentstatus","timestamp":"2026-04-11T16:00:00Z","message":{"id":"m1","model":"claude-opus-4-6","usage":{"input_tokens":8000,"output_tokens":2000,"cache_read_input_tokens":2000}}}
+            """,
+            modifiedAt: now.addingTimeInterval(-3600)
+        )
+        fs.addFile(
+            relativePath: ".claude/projects/-Users-testuser-Documents-agentstatus/s-apr10.jsonl",
+            content: """
+            {"type":"assistant","sessionId":"s-apr10","cwd":"/Users/testuser/Documents/agentstatus","timestamp":"2026-04-10T16:00:00Z","message":{"id":"m2","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":3000,"output_tokens":1000}}}
+            """,
+            modifiedAt: now.addingTimeInterval(-86_400)
+        )
+
+        let provider = ClaudeProvider(
+            httpClient: MockHTTPClient(responses: []),
+            keychain: MockKeychainReader(outcomes: [.data(nil)]),
+            fileSystem: fs,
+            homeDirectory: fs.homeDirectory
+        )
+
+        let snap = await provider.fetchSnapshot(now: now)
+        let stats = try! #require(snap.localStats)
+
+        // All 4 distinct days sorted chronologically
+        #expect(stats.dailyActivity.map(\.id) == ["2026-02-14", "2026-03-20", "2026-04-10", "2026-04-11"])
+        #expect(stats.dailyActivity.allSatisfy { $0.provider == .claude })
+
+        // Feb 14 from stats-cache
+        #expect(stats.dailyActivity[0].sessions == 2)
+        #expect(stats.dailyActivity[0].tokens == 40_000)
+        #expect(stats.dailyActivity[0].requests == 18)
+
+        // Mar 20 tokens populated from dailyModelTokens (60k + 15k = 75k)
+        #expect(stats.dailyActivity[1].sessions == 3)
+        #expect(stats.dailyActivity[1].tokens == 75_000)
+
+        // Apr 10 from JSONL only
+        #expect(stats.dailyActivity[2].sessions == 1)
+        #expect(stats.dailyActivity[2].tokens == 4_000)
+        #expect(stats.dailyActivity[2].requests == 1)
+
+        // Apr 11 merged via max without double counting: sessions max(1, 2)=2, tokens max(12000, 5000)=12000, requests max(1, 12)=12
+        #expect(stats.dailyActivity[3].sessions == 2)
+        #expect(stats.dailyActivity[3].tokens == 12_000)
+        #expect(stats.dailyActivity[3].requests == 12)
+    }
+
+    @Test("Extracts, decodes, ranks, and caps topProjects from JSONL cwd and encoded project folders")
+    func extractsAndRanksTopProjects() async {
+        let now = ClaudeTestFixtures.fixedNow
+        let fs = InMemoryFileSystem()
+
+        // Project 1: explicit cwd on user line, 2 sessions, 15,000 total tokens
+        fs.addFile(
+            relativePath: ".claude/projects/-Users-testuser-Documents-agentstatus/s1.jsonl",
+            content: """
+            {"type":"user","sessionId":"a1","cwd":"/Users/testuser/Documents/agentstatus/","timestamp":"2026-04-11T14:00:00Z"}
+            {"type":"assistant","sessionId":"a1","timestamp":"2026-04-11T14:05:00Z","message":{"model":"claude-opus-4-6","usage":{"input_tokens":7000,"output_tokens":3000}}}
+            """,
+            modifiedAt: now.addingTimeInterval(-7200)
+        )
+        fs.addFile(
+            relativePath: ".claude/projects/-Users-testuser-Documents-agentstatus/s2.jsonl",
+            content: """
+            {"type":"assistant","sessionId":"a2","cwd":"/Users/testuser/Documents/agentstatus","timestamp":"2026-04-11T17:00:00Z","message":{"model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":4000,"output_tokens":1000}}}
+            """,
+            modifiedAt: now.addingTimeInterval(-3600)
+        )
+
+        // Project 2: NO cwd field — decoded from encoded parent directory `-Users-testuser-Documents-my-app`, 1 session, 20,000 tokens
+        fs.addFile(
+            relativePath: ".claude/projects/-Users-testuser-Documents-my-app/s1.jsonl",
+            content: """
+            {"type":"assistant","sessionId":"m1","timestamp":"2026-04-10T12:00:00Z","message":{"model":"claude-opus-4-6","usage":{"input_tokens":15000,"output_tokens":5000}}}
+            """,
+            modifiedAt: now.addingTimeInterval(-86_400)
+        )
+
+        // Add 10 more projects with smaller token counts (including a token tie broken by session count) to verify top-10 cap
+        // Tie pair at 5000 tokens: tie-two-sessions (2 sessions) must beat tie-one-session (1 session)
+        fs.addFile(
+            relativePath: ".claude/projects/-Users-testuser-Documents-tie-one/s1.jsonl",
+            content: """
+            {"type":"assistant","sessionId":"t1","cwd":"/Users/testuser/Documents/tie-one","timestamp":"2026-04-09T12:00:00Z","message":{"model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":5000,"output_tokens":0}}}
+            """,
+            modifiedAt: now.addingTimeInterval(-2 * 86_400)
+        )
+        fs.addFile(
+            relativePath: ".claude/projects/-Users-testuser-Documents-tie-two/s1.jsonl",
+            content: """
+            {"type":"assistant","sessionId":"t2a","cwd":"/Users/testuser/Documents/tie-two","timestamp":"2026-04-09T12:00:00Z","message":{"model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":2500,"output_tokens":0}}}
+            {"type":"assistant","sessionId":"t2b","cwd":"/Users/testuser/Documents/tie-two","timestamp":"2026-04-09T13:00:00Z","message":{"model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":2500,"output_tokens":0}}}
+            """,
+            modifiedAt: now.addingTimeInterval(-2 * 86_400)
+        )
+
+        for idx in 1...8 {
+            let tokens = idx * 100
+            fs.addFile(
+                relativePath: ".claude/projects/-Users-testuser-Documents-extra-\(idx)/s.jsonl",
+                content: """
+                {"type":"assistant","sessionId":"e\(idx)","cwd":"/Users/testuser/Documents/extra-\(idx)","timestamp":"2026-04-07T12:00:00Z","message":{"model":"claude-haiku-4-5-20251001","usage":{"input_tokens":\(tokens),"output_tokens":0}}}
+                """,
+                modifiedAt: now.addingTimeInterval(-4 * 86_400)
+            )
+        }
+
+        let provider = ClaudeProvider(
+            httpClient: MockHTTPClient(responses: []),
+            keychain: MockKeychainReader(outcomes: [.data(nil)]),
+            fileSystem: fs,
+            homeDirectory: fs.homeDirectory
+        )
+
+        let snap = await provider.fetchSnapshot(now: now)
+        let stats = try! #require(snap.localStats)
+
+        // Capped to top 10 out of 12 total projects
+        #expect(stats.topProjects.count == 10)
+        #expect(stats.topProjects.allSatisfy { $0.provider == .claude })
+
+        // Rank 1: my-app (20,000 tokens, decoded from encoded folder name)
+        #expect(stats.topProjects[0].name == "my-app")
+        #expect(stats.topProjects[0].path == "/Users/testuser/Documents/my-app")
+        #expect(stats.topProjects[0].tokens == 20_000)
+        #expect(stats.topProjects[0].sessions == 1)
+
+        // Rank 2: agentstatus (15,000 tokens, 2 sessions, normalized trailing slash)
+        #expect(stats.topProjects[1].name == "agentstatus")
+        #expect(stats.topProjects[1].path == "/Users/testuser/Documents/agentstatus")
+        #expect(stats.topProjects[1].tokens == 15_000)
+        #expect(stats.topProjects[1].sessions == 2)
+
+        // Rank 3 & 4: tie at 5,000 tokens broken by sessions desc (tie-two before tie-one)
+        #expect(stats.topProjects[2].name == "tie-two")
+        #expect(stats.topProjects[2].sessions == 2)
+        #expect(stats.topProjects[3].name == "tie-one")
+        #expect(stats.topProjects[3].sessions == 1)
+    }
+}
