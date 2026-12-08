@@ -1361,4 +1361,32 @@ struct AntigravityProviderTests {
         #expect(snapshot.source == .liveCLI)
         #expect(abs((snapshot.primaryWindow?.usedPercent ?? -1) - 25.0) < 0.001)
     }
+
+    @Test("Parses real agy usage --json payload (no plan field; weekly is the binding limit)")
+    func parsesRealAgyUsagePayload() async {
+        // Verbatim shape of `agy usage --json` captured 2026-12-08 (the "response" text and descriptions trimmed).
+        let json = #"""
+        {"conversation_id":"","status":"SUCCESS","response":"","duration_seconds":0,"num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},"command":{"name":"usage","data":{"description":"","groups":[{"name":"Gemini Models","description":"","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.07911641895771027,"reset_time":"2026-12-13T00:51:55Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1,"reset_time":"2026-12-09T04:07:33Z"}]},{"name":"Claude and GPT models","description":"","buckets":[{"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.7502696514129639,"reset_time":"2026-12-13T00:47:50Z"},{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}
+        """#
+        let fs = makeFSWithAgy()
+        let provider = AntigravityProvider(
+            processRunner: MockProcessRunner { _, _, _ in ProcessOutput(stdout: Data(json.utf8), exitCode: 0) },
+            fileSystem: fs,
+            cliResolver: CLIPathResolver(fileSystem: fs, environmentPATH: ""),
+            homeDirectory: home
+        )
+
+        let snapshot = await provider.fetchSnapshot(now: fixedNow)
+        #expect(snapshot.source == .liveCLI)
+        #expect(snapshot.primaryWindow?.id == "gemini-5h")
+        #expect(snapshot.primaryWindow?.label == "5-Hour Session")
+        #expect(snapshot.primaryWindow?.usedPercent == 0)
+        #expect(snapshot.secondaryWindow?.id == "gemini-weekly")
+        #expect(snapshot.secondaryWindow?.label == "7-Day Weekly")
+        #expect(abs((snapshot.headlineUsedPercent ?? -1) - 92.088) < 0.01)
+        #expect(snapshot.status == .critical)
+        #expect(snapshot.planName == nil) // agy exposes no tier anywhere
+        #expect(snapshot.modelBreakdowns.count == 4)
+        #expect(snapshot.modelBreakdowns.first { $0.id == "3p-5h" }?.resetsAt == nil) // 1970 sentinel
+    }
 }
