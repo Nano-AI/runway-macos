@@ -60,6 +60,7 @@ struct PopoverRootView: View {
         }
         .frame(width: DesignTokens.popoverWidth)
         .fixedSize(horizontal: false, vertical: true)
+        .modifier(UIScaleModifier(scale: settings.uiScale.factor))
         .popoverChromeBackground()
         .onKeyPress(.escape) {
             if showSettings {
@@ -81,7 +82,6 @@ struct PopoverRootView: View {
                     settings: settings,
                     store: store,
                     onBack: { toggleSettings(false) },
-                    onCopyAll: { copyAllSummary(now: now) },
                     onQuit: quitApp
                 )
                 .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .trailing)))
@@ -109,7 +109,9 @@ struct PopoverRootView: View {
                 .fill(DesignTokens.hairlineColor(colorScheme: colorScheme, contrast: contrast))
                 .frame(height: 0.5)
 
-            Group {
+            // Hugs its content (no scrollbar) until the popover would run past the bottom of the
+            // screen; then the tab content scrolls and the header/footer stay put.
+            ScrollView {
                 switch selectedTab {
                 case .usage:
                     usageTabContent(now: now)
@@ -117,6 +119,8 @@ struct PopoverRootView: View {
                     statsTabContent(now: now)
                 }
             }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(maxHeight: maxTabContentHeight)
 
             Rectangle()
                 .fill(DesignTokens.hairlineColor(colorScheme: colorScheme, contrast: contrast))
@@ -126,15 +130,21 @@ struct PopoverRootView: View {
         }
     }
 
+    /// Screen height left for tab content after header, footer, popover arrow and a bottom margin.
+    private var maxTabContentHeight: CGFloat {
+        guard fixedNow == nil, let screen = NSScreen.main else { return .infinity } // previews: full height
+        return max(240, screen.visibleFrame.height / settings.uiScale.factor - 150)
+    }
+
     private func mainHeader(now: Date) -> some View {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 1) {
                 Text("Runway")
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.primary)
 
                 Text(headerSubtitle(now: now))
-                    .font(.system(size: 10.5).monospacedDigit())
+                    .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -223,21 +233,21 @@ struct PopoverRootView: View {
             return "Checking providers…"
         }
         let relative = UsageFormatters.formatRelativeUpdated(from: store.lastUpdatedAt, now: now)
-        if relative == "Just now" {
-            return "Updated just now"
+        let updated: String
+        switch relative {
+        case "Just now": updated = "Updated just now"
+        case "Never": updated = "Not yet updated"
+        default: updated = "Updated \(relative)"
         }
-        if relative == "Never" {
-            return "Not yet updated"
-        }
-        return "Updated \(relative)"
+        // Per-provider counts live on each card's "N active" pill; the header carries the total.
+        let running = store.activeAgents.totalRunning
+        return running > 0 ? "\(updated) · \(running) running" : updated
     }
 
     // MARK: - Usage Tab (Zero Internal Scrolling — Auto-Sizes Cleanly)
 
     private func usageTabContent(now: Date) -> some View {
         VStack(spacing: DesignTokens.cardSpacing) {
-            ActiveAgentsStripView(snapshot: store.activeAgents)
-
             if store.orderedSnapshots.isEmpty {
                 allProvidersHiddenView
             } else {
@@ -256,11 +266,15 @@ struct PopoverRootView: View {
                             }
                         },
                         onCopySummary: {
-                            copyText(UsageFormatters.providerClipboardSummary(
-                                snapshot,
-                                mode: settings.percentageDisplayMode,
+                            copyCardsImage(
+                                [snapshot],
+                                textFallback: UsageFormatters.providerClipboardSummary(
+                                    snapshot,
+                                    mode: settings.percentageDisplayMode,
+                                    now: now
+                                ),
                                 now: now
-                            ))
+                            )
                         },
                         onOpenDashboard: {
                             openURL(snapshot.provider.dashboardURL)
@@ -289,7 +303,7 @@ struct PopoverRootView: View {
                 .foregroundStyle(.tertiary)
 
             Text("All providers are hidden")
-                .font(.system(size: 12.5, weight: .semibold))
+                .font(.system(size: 13, weight: .semibold))
 
             Text("Enable Antigravity, Codex, or Claude to monitor usage from the menu bar.")
                 .font(.system(size: 11))
@@ -321,19 +335,23 @@ struct PopoverRootView: View {
 
     private func dashboardFooter(now: Date) -> some View {
         HStack(spacing: 8) {
+            // Usage tab only: on Stats it would copy the usage cards, next to the stats "Copy Card".
+            if selectedTab == .usage {
             Button {
                 copyAllSummary(now: now)
             } label: {
                 HStack(spacing: 3.5) {
-                    Image(systemName: didCopyAll ? "checkmark" : "doc.on.doc")
+                    Image(systemName: didCopyAll ? "checkmark" : "photo.on.rectangle")
                         .font(.system(size: 10, weight: .medium))
                         .contentTransition(.symbolEffect(.replace))
                     Text(didCopyAll ? "Copied" : "Copy All")
                 }
+                .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .help("Copy all provider summaries to clipboard")
+            .help("Copy all provider cards to the clipboard as an image")
+            }
 
             Spacer()
 
@@ -381,12 +399,9 @@ struct PopoverRootView: View {
     // MARK: - Actions
 
     private func toggleExpanded(_ provider: ProviderID) {
+        // Accordion: one open card at a time, so the popover can't outgrow the screen.
         withAnimation(DesignTokens.animation(DesignTokens.layoutSpring, reduceMotion: reduceMotion)) {
-            if expandedProviders.contains(provider) {
-                expandedProviders.remove(provider)
-            } else {
-                expandedProviders.insert(provider)
-            }
+            expandedProviders = expandedProviders.contains(provider) ? [] : [provider]
         }
     }
 
@@ -402,7 +417,7 @@ struct PopoverRootView: View {
             mode: settings.percentageDisplayMode,
             now: now
         )
-        copyText(text)
+        copyCardsImage(store.orderedSnapshots, textFallback: text, now: now)
         copyAllTask?.cancel()
         withAnimation(DesignTokens.animation(DesignTokens.numericSpring, reduceMotion: reduceMotion)) {
             didCopyAll = true
@@ -416,10 +431,40 @@ struct PopoverRootView: View {
         }
     }
 
-    private func copyText(_ text: String) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
+    /// Copies collapsed provider cards as an image (what you see), with the text summary as fallback.
+    private func copyCardsImage(_ snapshots: [ProviderUsageSnapshot], textFallback: String, now: Date) {
+        let isDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let cards = VStack(spacing: DesignTokens.cardSpacing) {
+            ForEach(snapshots, id: \.provider) { snapshot in
+                ProviderCardView(
+                    snapshot: snapshot,
+                    percentageMode: settings.percentageDisplayMode,
+                    activeAgentCount: store.activeAgents.count(for: snapshot.provider),
+                    isExpanded: false,
+                    isRefreshing: false,
+                    now: now,
+                    onToggleExpand: {},
+                    onRefresh: {},
+                    onCopySummary: {},
+                    onOpenDashboard: {}
+                )
+            }
+            Text("Runway · \(now.formatted(date: .abbreviated, time: .shortened))")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+        .environment(\.isExportingImage, true)
+        .padding(DesignTokens.outerPadding)
+        .frame(width: DesignTokens.popoverWidth)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .clipShape(.rect(cornerRadius: 12))
+        .environment(\.colorScheme, isDark ? .dark : .light)
+
+        ImageExporter.copy(
+            png: ImageExporter.renderPNG(cards, appearance: isDark ? .darkAqua : .aqua),
+            textFallback: textFallback
+        )
     }
 
     private func quitApp() {
@@ -456,5 +501,33 @@ struct RefreshSymbolView: View {
                     .rotationEffect(.degrees(angle))
             }
         }
+    }
+}
+
+// MARK: - Interface Size
+
+/// Scales the whole popover uniformly (fonts, icons, spacing). A Layout reports the content's
+/// natural size × scale on the first pass, so NSPopover sizes correctly with no measure-then-resize flash.
+private struct UIScaleModifier: ViewModifier {
+    let scale: CGFloat
+
+    func body(content: Content) -> some View {
+        ScaledLayout(scale: scale) {
+            content.scaleEffect(scale, anchor: .topLeading)
+        }
+    }
+}
+
+private struct ScaledLayout: Layout {
+    let scale: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let natural = subviews.first?.sizeThatFits(.unspecified) ?? .zero
+        return CGSize(width: natural.width * scale, height: natural.height * scale)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let child = subviews.first else { return }
+        child.place(at: bounds.origin, anchor: .topLeading, proposal: ProposedViewSize(child.sizeThatFits(.unspecified)))
     }
 }

@@ -106,13 +106,14 @@
 
 ### Key Highlights
 
-- **Native macOS `MenuBarExtra`**: Translucent vibrancy chrome, crisp Light & Dark mode contrast, monospaced digits, and zero Electron overhead.
-- **3-Icon Compact % Menu Bar Mode**: Show the 3 official mini logos paired directly with each tool's live percentage (`[Claude] 92%  [Codex] 78%  [Antigravity] 34%`) right in your top-right menu bar, or switch to the 3-bar template gauge or minimal icon.
-- **Zero Internal Scrolling**: Dynamic auto-sizing popover shows every enabled provider, expanded breakdown, and full `/stats` analytics at once without nested scrollbars.
-- **Most Used &rarr; Least Used Ordering**: Providers, active agent chips, model breakdowns, and edited projects automatically sort from highest activity to lowest so what matters most is always at the top.
+- **Native macOS status item + popover**: Translucent vibrancy chrome, crisp Light & Dark mode contrast, monospaced digits, and zero Electron overhead. Uses a standard `NSPopover`, so it opens on every workspace with tiling window managers like AeroSpace.
+- **3-Icon Compact % Menu Bar Mode**: Show the 3 official mini logos paired directly with each tool's live percentage (`[Claude] 92%  [Codex] 78%  [Antigravity] 34%`) right in your top-right menu bar (amber at 75%, red at 90%), or switch to the 3-bar template gauge or minimal icon.
+- **Fits Your Screen**: The popover sizes itself to its content with no scrollbars, and only scrolls the card area if it would otherwise run past the bottom of the screen.
+- **Interface Size**: Scale the whole popover to 90%, 100%, 115%, or 130% in Settings &rarr; Appearance.
+- **Most Used &rarr; Least Used Ordering**: Providers, model breakdowns, and edited projects automatically sort from highest activity to lowest so what matters most is always at the top.
 - **Live Running Coding Agents Monitor**: Samples active `claude`, `codex` / `codex-rs`, and `agy` CLI processes plus active Antigravity brain sessions every 10 seconds.
 - **Claude Code `/stats` Parity & One-Click Visual Share Card**: `7D` / `30D` / `180D` / `1Y` and provider filters, dot-matrix activity heatmap with warm terracotta intensity bars, favorite model, total tokens (`Input · Output · Cache read · Cache write`), longest session, streaks, peak hour, playful fun-fact line, Most Used Models & Most Edited Projects, and **Copy Card** (renders a `@2x` PNG share card straight to your macOS clipboard alongside a plain-text fallback).
-- **Daily vs Weekly Visibility**: Each provider card shows primary session & weekly quota bars plus a subtle `Today vs 7d` burn readout right on the card, with clean plan badges including Codex **`Pro (5x)`**.
+- **Daily vs Weekly Visibility**: Each provider card shows session & weekly quota bars plus a `Today vs 7d` token and session readout. The headline percentage is always the limit closest to running out (e.g. a 92% weekly beats a 0% 5-hour window). Plan badges include Claude **`Max (20x)`** and Codex **`Pro (5x)`** / **`Pro (20x)`**.
 - **Local-First & Read-Only Privacy**: Zero third-party servers, zero telemetry, zero external Swift package dependencies — credentials and local logs stay strictly on your Mac.
 
 ### Built With
@@ -168,7 +169,7 @@ All available `Makefile` targets:
 | `make build` | Build the release binary via `swift build -c release` |
 | `make clean` | Clean SwiftPM build artifacts and remove `dist/` |
 
-> **Launch at Login**: `SMAppService.mainApp` requires running from a bundled `Runway.app` (e.g., via `make run` or `/Applications/Runway.app`).
+> **Launch at Login** is on by default and re-registers itself on every launch, so rebuilding or moving the app never silently drops it. It requires the bundled `Runway.app`; install it with `make install` so the login item points at a stable `/Applications/Runway.app`. If macOS asks for approval, Settings shows an **Open Login Items** button.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -186,7 +187,7 @@ Configure the top-right status bar appearance inside Settings (`⌘,`):
 
 ### Usage & Stats Views
 
-- **Usage Tab**: Displays the **Live Running Agents** strip (total running count + per-tool badges) above expandable provider cards ordered dynamically from **most used &rarr; least used**. Each card shows session & weekly quota bars, reset countdowns, and a compact `Today vs 7d` comparison; click any card to inspect model-tier usage, extra credits, local token/session counts, and quick actions (`Copy`, `Open`, `Refresh`).
+- **Usage Tab**: Expandable provider cards ordered dynamically from **most used &rarr; least used**, with the total number of running agents in the header and an `N active` pill on each card. Each card shows quota bars (the binding limit first), reset countdowns, a runway forecast, and a `Today vs 7d` comparison; click a card to expand it (one at a time, accordion-style) for per-model quota or token totals, extra credits, local activity, and quick actions (`Copy Card`, `Open`). Cards fill in one by one as each provider answers. **Copy All** copies an image of every card.
 - **Stats Tab**: Mirrors and elevates Claude Code's `/stats` dashboard across all three tools:
   - **Filters**: `7D` / `30D` / `180D` / `1Y` and `All` / `AGY` / `Codex` / `Claude`.
   - **Copy Card**: One-click button that renders a crisp `@2x` PNG share card straight to your macOS clipboard (alongside a plain-text summary fallback) so you can paste it directly into Slack, Discord, X, or GitHub.
@@ -207,7 +208,7 @@ Available whenever the Runway popover is open:
 | `Esc` | Return from Settings to Dashboard (or dismiss popover) |
 | `⌘Q` | Quit Runway |
 
-Right-clicking any provider card opens a native context menu (`Refresh`, `Copy Summary`, `Open Usage Page`, `Expand / Collapse`).
+Right-clicking any provider card opens a native context menu (`Refresh`, `Copy Card`, `Open Usage Page`, `Expand / Collapse`). Copy actions put a `@2x` PNG of the card(s) on the clipboard, with a plain-text summary as fallback.
 
 ### Data Sources & Privacy
 
@@ -215,21 +216,23 @@ All credentials and local logs stay **strictly on your Mac** and are read **read
 
 | Provider | Primary Live Source | Local History, Projects & Active Agent Detection |
 | :--- | :--- | :--- |
-| **Antigravity** | Official `agy usage --json` CLI (fallback: `agy -p "/usage" --output-format json`) | Bounded 180-day scan of `~/.gemini/antigravity/brain/<conversation-id>/` timestamps, durations, hourly activity & `transcript.jsonl` workspace metadata; live `agy` CLI processes & recently active brain sessions (`&le; 120s`) |
+| **Antigravity** | Official `agy usage --json` CLI (fallback: `agy -p "/usage" --output-format json`). `agy` exposes no plan/tier, so no plan badge is shown | Bounded 180-day scan of both the desktop (`~/.gemini/antigravity/brain/`) and CLI (`~/.gemini/antigravity-cli/brain/`) conversation stores: per-step `input_tokens` / `output_tokens` / `cache_read_tokens` and models from `transcript.jsonl`, projects from `conversation_summaries.db`; live `agy` CLI processes & recently active brain sessions (`&le; 120s`) |
 | **Codex** | `GET https://chatgpt.com/backend-api/wham/usage` via `$CODEX_HOME/auth.json` or `~/.codex/auth.json` (maps `prolite` &rarr; **`Pro (5x)`**) | Bounded 180-day scan of `~/.codex/sessions/**/*.jsonl` (deduplicated per-rollout cumulative `token_count`, session durations, hourly buckets, `session_meta`/`turn_context` `cwd` projects, and last server-reported `rate_limits`); active `codex` / `codex-rs` processes |
-| **Claude** | `GET https://api.anthropic.com/api/oauth/usage` via macOS Keychain (`Claude Code-credentials`) or `~/.claude/.credentials.json` | `~/.claude/stats-cache.json` (`dailyActivity`, `dailyModelTokens`, `hourCounts`, `longestSession`, lifetime `modelUsage`) merged with bounded 180-day scan of `~/.claude/projects/**/*.jsonl` (cache read/write, per-model tokens, hourly activity, and `cwd` projects); active `claude` CLI processes |
+| **Claude** | `GET https://api.anthropic.com/api/oauth/usage` via macOS Keychain (`Claude Code-credentials`, read through `/usr/bin/security`) or `~/.claude/.credentials.json` | `~/.claude/stats-cache.json` (`dailyActivity`, `dailyModelTokens`, `hourCounts`, `longestSession`, lifetime `modelUsage`) merged with bounded 180-day scan of `~/.claude/projects/**/*.jsonl` (cache read/write, per-model tokens, hourly activity, and `cwd` projects); active `claude` CLI processes |
 
-When launched as a GUI `.app` bundle (where macOS LaunchServices supplies a minimal `PATH`), Runway automatically searches `~/.local/bin`, `~/.gemini/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, and `/usr/bin`. You can also configure a custom **`agy CLI Path`** override directly in Settings (`⌘,`).
+When launched as a GUI `.app` bundle (where macOS LaunchServices supplies a minimal `PATH`), Runway automatically searches `~/.local/bin`, `~/.gemini/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, and `/usr/bin`. You can also configure a custom **Antigravity CLI Path** override directly in Settings (`⌘,`).
 
 ### Troubleshooting
 
 - **Provider shows "Not signed in"**:
-  - **Antigravity**: Run `agy` in Terminal, then click **Check Again** (or set **agy CLI Path** in Settings if installed in a custom directory).
+  - **Antigravity**: Run `agy` in Terminal, then click **Check Again** (or set **Antigravity CLI Path** in Settings if installed in a custom directory).
   - **Codex**: Run `codex login` in Terminal. If only `OPENAI_API_KEY` is configured without ChatGPT OAuth tokens, Runway surfaces API Key mode with local session stats.
   - **Claude**: Run `claude` in Terminal to refresh your Claude Code OAuth session.
-- **macOS Keychain prompt for Claude**:
-  - Runway reads `Claude Code-credentials` once and caches the token in memory until expiration.
-  - Clicking **Deny** / **Cancel** remembers the denial for the rest of the session (never looping prompts) and falls back cleanly to `~/.claude/.credentials.json` and local Claude logs.
+- **macOS asks for your password on launch (Claude Keychain)**:
+  - Runway reads `Claude Code-credentials` through `/usr/bin/security`, the same tool Claude Code uses to store it, so the item's access list already trusts it and no prompt appears, even after rebuilding Runway.
+  - The token is cached in memory until it expires. If access is ever denied, Runway remembers that for the session (no prompt loops) and falls back to `~/.claude/.credentials.json` and local Claude logs.
+- **Popover only opens on one workspace (AeroSpace / tiling WMs)**: Fixed by using a standard `NSPopover`; update to the latest build.
+- **`open` fails with error -600 right after `pkill -x Runway`**: The old instance was still exiting. Runway now waits briefly for it; if you see this on an older build, just run `open` again.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -237,8 +240,8 @@ When launched as a GUI `.app` bundle (where macOS LaunchServices supplies a mini
 
 ## Roadmap
 
-- [x] Native macOS 14+ `MenuBarExtra` app with zero external dependencies (`Swift 6`)
-- [x] Live quota & reset countdowns for Antigravity, Codex (`Pro (5x)`), and Claude
+- [x] Native macOS 14+ menu bar app (`NSStatusItem` + `NSPopover`) with zero external dependencies (`Swift 6`)
+- [x] Live quota & reset countdowns for Antigravity, Codex (`Pro (5x)` / `Pro (20x)`), and Claude (`Max (20x)`)
 - [x] Official full-color bundled provider logos & 3-icon Compact % menu bar mode
 - [x] Live running coding agent monitor (`claude`, `codex`, `agy` & active brain sessions)
 - [x] Dynamic most-used &rarr; least-used ordering with zero internal scrolling

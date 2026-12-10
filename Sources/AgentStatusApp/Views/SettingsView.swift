@@ -1,11 +1,11 @@
 import AgentStatusCore
+import ServiceManagement
 import SwiftUI
 
 struct SettingsView: View {
     @Bindable var settings: AppSettings
     let store: UsageStore
     let onBack: () -> Void
-    let onCopyAll: () -> Void
     let onQuit: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -13,8 +13,6 @@ struct SettingsView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
-    @State private var didCopyAll = false
-    @State private var copyTask: Task<Void, Never>?
     @State private var agyPathText: String = ""
     @FocusState private var isAgyPathFocused: Bool
 
@@ -46,7 +44,6 @@ struct SettingsView: View {
             store.restartAutoRefresh()
         }
         .onDisappear {
-            copyTask?.cancel()
             commitAgyCLIPath(refreshAfter: false)
         }
     }
@@ -87,7 +84,7 @@ struct SettingsView: View {
     // MARK: - Sections
 
     private var displaySection: some View {
-        settingsCard(title: "MENU BAR") {
+        settingsCard(title: "APPEARANCE") {
             VStack(alignment: .leading, spacing: 9) {
                 HStack {
                     Text("Display Style")
@@ -111,6 +108,21 @@ struct SettingsView: View {
                     Picker("Quota Metric", selection: $settings.percentageDisplayMode) {
                         ForEach(PercentageDisplayMode.allCases) { mode in
                             Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                    .frame(width: 196, alignment: .trailing)
+                }
+
+                HStack {
+                    Text("Interface Size")
+                        .font(.system(size: 12))
+                    Spacer()
+                    Picker("Interface Size", selection: $settings.uiScale) {
+                        ForEach(UIScale.allCases, id: \.self) { scale in
+                            Text(scale.label).tag(scale)
                         }
                     }
                     .labelsHidden()
@@ -159,12 +171,19 @@ struct SettingsView: View {
                     }
 
                     if let error = settings.launchAtLoginError {
-                        Text(error)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.orange)
+                        HStack(spacing: 6) {
+                            Text(error)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.orange)
+                            Button("Open Login Items") {
+                                SMAppService.openSystemSettingsLoginItems()
+                            }
+                            .buttonStyle(.link)
+                            .font(.system(size: 11))
+                        }
                     } else if !settings.launchAtLoginAvailable {
                         Text("Available when launched from Runway.app")
-                            .font(.system(size: 10.5))
+                            .font(.system(size: 11))
                             .foregroundStyle(.tertiary)
                     }
                 }
@@ -207,8 +226,8 @@ struct SettingsView: View {
                     .padding(.vertical, 2)
 
                 HStack(spacing: 8) {
-                    Text("agy CLI Path")
-                        .font(.system(size: 11.5))
+                    Text("Antigravity CLI Path")
+                        .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
 
@@ -230,7 +249,7 @@ struct SettingsView: View {
                                     commitAgyCLIPath(refreshAfter: false)
                                 }
                             }
-                            .accessibilityLabel("Custom agy CLI path override")
+                            .accessibilityLabel("Custom Antigravity CLI path override")
 
                         if !agyPathText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             Button {
@@ -243,7 +262,7 @@ struct SettingsView: View {
                             }
                             .buttonStyle(.plain)
                             .help("Reset to auto-detect")
-                            .accessibilityLabel("Clear custom agy CLI path")
+                            .accessibilityLabel("Clear custom Antigravity CLI path")
                         }
                     }
                 }
@@ -269,9 +288,9 @@ struct SettingsView: View {
     ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title)
-                .font(.system(size: 9.5, weight: .semibold))
+                .font(.system(size: 10, weight: .semibold))
                 .tracking(0.5)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
                 .padding(.leading, 2)
 
             content()
@@ -298,21 +317,11 @@ struct SettingsView: View {
 
     private var footerBar: some View {
         HStack(spacing: 8) {
-            Text("Runway v0.1.0")
-                .font(.system(size: 10.5).monospacedDigit())
-                .foregroundStyle(.tertiary)
+            Text("Runway v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "–")")
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(.secondary)
 
             Spacer()
-
-            Button(action: triggerCopyAll) {
-                HStack(spacing: 3.5) {
-                    Image(systemName: didCopyAll ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 10, weight: .medium))
-                        .contentTransition(.symbolEffect(.replace))
-                    Text(didCopyAll ? "Copied" : "Copy All")
-                }
-            }
-            .buttonStyle(SubtleActionButtonStyle())
 
             Button(action: onQuit) {
                 Text("Quit Runway")
@@ -324,20 +333,5 @@ struct SettingsView: View {
         }
         .padding(.horizontal, DesignTokens.outerPadding)
         .frame(height: 36)
-    }
-
-    private func triggerCopyAll() {
-        onCopyAll()
-        copyTask?.cancel()
-        withAnimation(DesignTokens.animation(DesignTokens.numericSpring, reduceMotion: reduceMotion)) {
-            didCopyAll = true
-        }
-        copyTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(DesignTokens.animation(DesignTokens.numericSpring, reduceMotion: reduceMotion)) {
-                didCopyAll = false
-            }
-        }
     }
 }

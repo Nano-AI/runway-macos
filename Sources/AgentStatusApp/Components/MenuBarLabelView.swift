@@ -53,7 +53,7 @@ enum MenuBarGaugeRenderer {
         snapshots: [ProviderUsageSnapshot],
         mode: PercentageDisplayMode
     ) -> NSImage {
-        let items: [(logo: NSImage?, fallbackGlyph: String, text: String)] = snapshots.map { snapshot in
+        let items: [(logo: NSImage?, fallbackGlyph: String, text: String, used: Double?)] = snapshots.map { snapshot in
             let text: String
             if let used = snapshot.headlineUsedPercent {
                 let pct = Int(UsageFormatters.displayPercent(usedPercent: used, mode: mode).rounded())
@@ -64,7 +64,8 @@ enum MenuBarGaugeRenderer {
             return (
                 logo: ProviderLogoLoader.image(for: snapshot.provider),
                 fallbackGlyph: snapshot.provider.compactGlyph,
-                text: text
+                text: text,
+                used: snapshot.headlineUsedPercent
             )
         }
 
@@ -123,7 +124,12 @@ enum MenuBarGaugeRenderer {
                 let label = item.logo == nil ? "\(item.fallbackGlyph) \(item.text)" : item.text
                 let textSize = textSizes[index]
                 let textY = floor((rect.height - textSize.height) / 2.0)
-                (label as NSString).draw(at: NSPoint(x: cursorX, y: textY), withAttributes: drawAttrs)
+                // Same 75/90% thresholds as the in-app meters, so a near-limit tool stands out at a glance.
+                var itemAttrs = drawAttrs
+                if let used = item.used, used >= 75 {
+                    itemAttrs[.foregroundColor] = used >= 90 ? NSColor.systemRed : NSColor.systemOrange
+                }
+                (label as NSString).draw(at: NSPoint(x: cursorX, y: textY), withAttributes: itemAttrs)
                 cursorX += ceil(textSize.width)
 
                 if index < items.count - 1 {

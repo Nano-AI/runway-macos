@@ -180,10 +180,7 @@ public final class UsageStore {
             await monitor.sampleActiveAgents(now: now)
         }.value
 
-        let fetched: [ProviderUsageSnapshot] = await withTaskGroup(
-            of: ProviderUsageSnapshot.self,
-            returning: [ProviderUsageSnapshot].self
-        ) { group in
+        await withTaskGroup(of: ProviderUsageSnapshot.self) { group in
             for provider in targetProviders {
                 group.addTask(priority: .utility) {
                     await Task.detached(priority: .utility) {
@@ -191,15 +188,12 @@ public final class UsageStore {
                     }.value
                 }
             }
-            var results: [ProviderUsageSnapshot] = []
+            // Publish each card as soon as its own provider answers, instead of every card
+            // waiting on the slowest one (agy can take ~8s), which left all cards on "Checking…".
             for await snapshot in group {
-                results.append(snapshot)
+                applyIncomingSnapshot(snapshot)
+                refreshingProviders.remove(snapshot.provider)
             }
-            return results
-        }
-
-        for incoming in fetched {
-            applyIncomingSnapshot(incoming)
         }
         activeAgents = await sampledAgents
         lastUpdatedAt = now

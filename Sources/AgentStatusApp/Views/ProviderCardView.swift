@@ -17,6 +17,7 @@ struct ProviderCardView: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.isExportingImage) private var isExportingImage
 
     @State private var isHovered = false
     @State private var didCopy = false
@@ -37,8 +38,8 @@ struct ProviderCardView: View {
             }
 
             if isExpanded {
-                // Opacity only: the MenuBarExtra window snaps to its new height, so a vertical
-                // move here slides content against a frame that has already jumped (reads as chop).
+                // Opacity only: the popover resizes itself, and a vertical move on top of that
+                // slides content against the moving frame (reads as chop).
                 expandedDetailsSection
                     .transition(.opacity)
             }
@@ -74,7 +75,7 @@ struct ProviderCardView: View {
             Button("Refresh \(snapshot.provider.displayName)") {
                 onRefresh()
             }
-            Button("Copy Summary") {
+            Button("Copy Card") {
                 triggerCopy()
             }
             Button("Open Usage Page") {
@@ -114,6 +115,7 @@ struct ProviderCardView: View {
 
                 headlineStatusView
 
+                if !isExportingImage {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.tertiary)
@@ -122,6 +124,7 @@ struct ProviderCardView: View {
                         DesignTokens.animation(DesignTokens.layoutSpring, reduceMotion: reduceMotion),
                         value: isExpanded
                     )
+                }
             }
             .contentShape(.rect)
         }
@@ -140,7 +143,7 @@ struct ProviderCardView: View {
             )
             let isLimitReached = snapshot.isAnyLimitReached
             Text(formatted)
-                .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                .font(.system(size: 13, weight: .semibold).monospacedDigit())
                 .foregroundStyle(DesignTokens.headlinePercentColor(
                     usedPercent: used,
                     isLimitReached: isLimitReached,
@@ -161,7 +164,7 @@ struct ProviderCardView: View {
                 .foregroundStyle(.orange)
         } else if let stats = snapshot.localStats {
             Text("\(UsageFormatters.formatTokenCount(stats.totalTokensToday)) today")
-                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                .font(.system(size: 12, weight: .medium).monospacedDigit())
                 .foregroundStyle(.secondary)
         } else {
             Text("Unavailable")
@@ -206,9 +209,13 @@ struct ProviderCardView: View {
     }
 
     private var quotaMetersBody: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            // A lone window (e.g. Claude with no 5h bucket) gets the main styling, not the dimmed secondary one.
-            if let primary = snapshot.primaryWindow ?? snapshot.secondaryWindow {
+        // The window driving the headline (most constrained, or the only one) gets the main bar,
+        // so a red "92% used" never sits next to an empty 5-hour bar.
+        let swapWindows = (snapshot.secondaryWindow?.usedPercent ?? -1) > (snapshot.primaryWindow?.usedPercent ?? -1)
+        let mainWindow = swapWindows ? snapshot.secondaryWindow : snapshot.primaryWindow
+        let otherWindow = swapWindows ? snapshot.primaryWindow : snapshot.secondaryWindow
+        return VStack(alignment: .leading, spacing: 10) {
+            if let primary = mainWindow {
                 let primaryForecast = primary.weeklyRunwayForecast(now: now)
                 VStack(alignment: .leading, spacing: 3.5) {
                     UsageProgressBar(
@@ -217,7 +224,7 @@ struct ProviderCardView: View {
                         isLimitReached: primary.isLimitReached,
                         height: 5.5,
                         dimmed: snapshot.status.isStale,
-                        paceMarkerFraction: primaryForecast?.elapsedFraction
+                        paceMarkerFraction: paceMarker(primary, primaryForecast)
                     )
                     .help(paceTooltip(for: primaryForecast))
 
@@ -243,7 +250,7 @@ struct ProviderCardView: View {
                 }
             }
 
-            if snapshot.primaryWindow != nil, let secondary = snapshot.secondaryWindow {
+            if let secondary = otherWindow {
                 let secondaryForecast = secondary.weeklyRunwayForecast(now: now)
                 VStack(alignment: .leading, spacing: 3) {
                     UsageProgressBar(
@@ -252,22 +259,22 @@ struct ProviderCardView: View {
                         isLimitReached: secondary.isLimitReached,
                         height: 4,
                         dimmed: snapshot.status.isStale,
-                        paceMarkerFraction: secondaryForecast?.elapsedFraction
+                        paceMarkerFraction: paceMarker(secondary, secondaryForecast)
                     )
                     .help(paceTooltip(for: secondaryForecast))
 
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text("\(secondary.label) · \(UsageFormatters.formatPercent(usedPercent: secondary.usedPercent, mode: percentageMode))")
-                            .font(.system(size: 10.5, weight: .regular).monospacedDigit())
-                            .foregroundStyle(.tertiary)
+                            .font(.system(size: 11, weight: .regular).monospacedDigit())
+                            .foregroundStyle(.secondary)
                             .lineLimit(1)
 
                         Spacer(minLength: 4)
 
                         if let reset = UsageFormatters.formatResetCountdown(to: secondary.resetsAt, now: now) {
                             Text(reset)
-                                .font(.system(size: 10.5, weight: .regular).monospacedDigit())
-                                .foregroundStyle(.tertiary)
+                                .font(.system(size: 11, weight: .regular).monospacedDigit())
+                                .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
                     }
@@ -288,6 +295,12 @@ struct ProviderCardView: View {
         }
     }
 
+    /// Pace tick only when usage is ahead of elapsed time (burning too fast); otherwise it's noise.
+    private func paceMarker(_ window: UsageWindow, _ forecast: WeeklyRunwayForecast?) -> Double? {
+        guard let forecast, window.usedPercent / 100.0 > forecast.elapsedFraction else { return nil }
+        return forecast.elapsedFraction
+    }
+
     private func runwayForecastRow(_ forecast: WeeklyRunwayForecast) -> some View {
         let text = UsageFormatters.formatRunwayForecast(forecast)
         let color = runwayPaceColor(forecast.pace)
@@ -295,7 +308,7 @@ struct ProviderCardView: View {
         return HStack(spacing: 4) {
             if forecast.pace == .burningHot || forecast.pace == .exhausted {
                 Image(systemName: "flame.fill")
-                    .font(.system(size: 8.5, weight: .semibold))
+                    .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(color)
             }
             Text(text)
@@ -340,25 +353,25 @@ struct ProviderCardView: View {
     private func dailyVsWeeklyRow(stats: LocalUsageStats) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             if stats.totalTokensToday > 0 || stats.totalTokensLast7Days > 0 {
-                let todayTok = UsageFormatters.formatTokenCount(stats.totalTokensToday, lowercaseUnit: true)
-                let weekTok = UsageFormatters.formatTokenCount(stats.totalTokensLast7Days, lowercaseUnit: true)
+                let todayTok = UsageFormatters.formatTokenCount(stats.totalTokensToday)
+                let weekTok = UsageFormatters.formatTokenCount(stats.totalTokensLast7Days)
                 Text("Today \(todayTok) · 7d \(weekTok) tokens")
                     .font(.system(size: 10, weight: .regular).monospacedDigit())
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
 
                 Spacer(minLength: 4)
 
                 if stats.sessionsToday > 0 || stats.sessionsLast7Days > 0 {
-                    Text("\(stats.sessionsToday) / \(stats.sessionsLast7Days) sess")
+                    Text("Sessions \(stats.sessionsToday) · \(stats.sessionsLast7Days)")
                         .font(.system(size: 10, weight: .regular).monospacedDigit())
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
             } else {
                 Text("Today \(stats.sessionsToday) · 7d \(stats.sessionsLast7Days) sessions")
                     .font(.system(size: 10, weight: .regular).monospacedDigit())
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
             }
@@ -372,7 +385,7 @@ struct ProviderCardView: View {
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(.orange)
             Text("Stale · \(UsageFormatters.formatRelativeUpdated(from: snapshot.fetchedAt, now: now))")
-                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                .font(.system(size: 11, weight: .medium).monospacedDigit())
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
             Spacer(minLength: 4)
@@ -389,7 +402,7 @@ struct ProviderCardView: View {
 
             HStack(spacing: 6) {
                 markdownCaption(localNoteText)
-                    .font(.system(size: 10.5))
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
@@ -418,7 +431,7 @@ struct ProviderCardView: View {
                     .foregroundStyle(snapshot.status.isUnauthenticated ? .orange : .secondary)
 
                 markdownCaption(emptyHeadlineText)
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
             }
@@ -431,7 +444,7 @@ struct ProviderCardView: View {
                     HStack(spacing: 3) {
                         Text("Usage Page")
                         Image(systemName: "arrow.up.right")
-                            .font(.system(size: 9.5, weight: .semibold))
+                            .font(.system(size: 10, weight: .semibold))
                     }
                 }
                 .buttonStyle(SubtleActionButtonStyle())
@@ -481,11 +494,11 @@ struct ProviderCardView: View {
             if let account = snapshot.accountIdentifier, !account.isEmpty {
                 HStack(spacing: 4) {
                     Text("Account")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.tertiary)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
                     Spacer()
                     Text(account)
-                        .font(.system(size: 10.5).monospacedDigit())
+                        .font(.system(size: 11).monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -511,7 +524,10 @@ struct ProviderCardView: View {
 
     private var modelBreakdownsSection: some View {
         VStack(alignment: .leading, spacing: 4) {
-            sectionMicroLabel("MODEL TIERS")
+            // Quota groups (Claude/Antigravity) vs local per-model token totals (Codex, 180-day scan).
+            sectionMicroLabel(snapshot.modelBreakdowns.contains { $0.usedPercent != nil }
+                ? "QUOTA BY MODEL"
+                : "TOKENS BY MODEL · 180 DAYS")
 
             VStack(alignment: .leading, spacing: 5) {
                 ForEach(sortedModelBreakdowns) { model in
@@ -615,10 +631,10 @@ struct ProviderCardView: View {
     private func metricTile(label: String, value: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(label)
-                .font(.system(size: 9.5, weight: .medium))
-                .foregroundStyle(.tertiary)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.secondary)
             Text(value)
-                .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                .font(.system(size: 12, weight: .semibold).monospacedDigit())
                 .foregroundStyle(.primary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
@@ -640,39 +656,32 @@ struct ProviderCardView: View {
 
             Button(action: triggerCopy) {
                 HStack(spacing: 3.5) {
-                    Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
+                    Image(systemName: didCopy ? "checkmark" : "photo.on.rectangle")
                         .font(.system(size: 10, weight: .medium))
                         .contentTransition(.symbolEffect(.replace))
-                    Text(didCopy ? "Copied" : "Copy")
+                    Text(didCopy ? "Copied" : "Copy Card")
                 }
             }
             .buttonStyle(SubtleActionButtonStyle())
-            .accessibilityLabel("Copy \(snapshot.provider.displayName) usage summary")
+            .accessibilityLabel("Copy \(snapshot.provider.displayName) usage card as an image")
 
             Button(action: onOpenDashboard) {
                 HStack(spacing: 3) {
                     Text("Open")
                     Image(systemName: "arrow.up.right")
-                        .font(.system(size: 9.5, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                 }
             }
             .buttonStyle(SubtleActionButtonStyle())
             .accessibilityLabel("Open \(snapshot.provider.displayName) usage page")
-
-            Button(action: onRefresh) {
-                RefreshSymbolView(isRefreshing: isRefreshing, size: 10.5)
-            }
-            .buttonStyle(CompactIconButtonStyle())
-            .help("Refresh \(snapshot.provider.displayName)")
-            .accessibilityLabel("Refresh \(snapshot.provider.displayName)")
         }
     }
 
     private func sectionMicroLabel(_ title: String) -> some View {
         Text(title)
-            .font(.system(size: 9.5, weight: .semibold))
+            .font(.system(size: 10, weight: .semibold))
             .tracking(0.5)
-            .foregroundStyle(.tertiary)
+            .foregroundStyle(.secondary)
     }
 
     private func markdownCaption(_ text: String) -> Text {

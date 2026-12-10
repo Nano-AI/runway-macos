@@ -6,6 +6,8 @@ extension EnvironmentValues {
     /// Set to `true` during offscreen snapshot rendering so translucent system materials
     /// fall back to crisp opaque macOS window surfaces.
     @Entry var isSnapshotRendering: Bool = false
+    /// True while rendering cards for the clipboard: hides interactive affordances (chevrons).
+    @Entry var isExportingImage: Bool = false
 }
 
 enum DesignTokens {

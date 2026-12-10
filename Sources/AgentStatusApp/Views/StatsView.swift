@@ -96,7 +96,7 @@ struct StatsView: View {
     ) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
+                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
                 .foregroundStyle(isSelected ? .primary : .secondary)
                 .padding(.horizontal, 7)
                 .frame(height: 20)
@@ -182,15 +182,7 @@ struct StatsView: View {
 
         return statsCard(padding: 9) {
             VStack(alignment: .leading, spacing: 5.5) {
-                HStack {
-                    sectionMicroLabel("TOOL SHARE")
-                    Spacer()
-                    if stats.averageTokensPerActiveDay > 0 {
-                        Text("\(UsageFormatters.formatTokenCount(stats.averageTokensPerActiveDay, lowercaseUnit: true)) / active day")
-                            .font(.system(size: 9.5, weight: .medium).monospacedDigit())
-                            .foregroundStyle(.tertiary)
-                    }
-                }
+                sectionMicroLabel("TOOL SHARE")
 
                 GeometryReader { proxy in
                     let totalWidth = max(1, proxy.size.width)
@@ -204,7 +196,7 @@ struct StatsView: View {
                             if share.sharePercent > 0 {
                                 let w = usableWidth * CGFloat(share.sharePercent / totalShare)
                                 Capsule(style: .continuous)
-                                    .fill(shareSegmentColor(rank: index))
+                                    .fill(providerBrandColor(share.provider))
                                     .frame(width: max(4, w))
                             }
                         }
@@ -217,11 +209,11 @@ struct StatsView: View {
                         HStack(spacing: 4) {
                             ProviderIconBadge(provider: share.provider, size: 14)
                             Text(share.provider.displayName)
-                                .font(.system(size: 10.5, weight: index == 0 ? .semibold : .medium))
+                                .font(.system(size: 11, weight: index == 0 ? .semibold : .medium))
                                 .foregroundStyle(index == 0 ? .primary : .secondary)
                                 .lineLimit(1)
                             Text("\(Int(share.sharePercent.rounded()))%")
-                                .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
                         .opacity(share.tokens > 0 || share.sessions > 0 ? 1.0 : 0.45)
@@ -235,12 +227,12 @@ struct StatsView: View {
         }
     }
 
-    private func shareSegmentColor(rank: Int) -> Color {
-        let base = DesignTokens.neutralMeterFill(colorScheme: colorScheme)
-        switch rank {
-        case 0: return base
-        case 1: return base.opacity(0.55)
-        default: return base.opacity(0.28)
+    /// Matches each provider's logo, so the bar reads with the legend instead of as grey shades.
+    private func providerBrandColor(_ provider: ProviderID) -> Color {
+        switch provider {
+        case .claude: DesignTokens.claudeCoralAccent(colorScheme: colorScheme)
+        case .codex: Color(red: 0.42, green: 0.40, blue: 0.96)
+        case .antigravity: Color(red: 0.26, green: 0.52, blue: 0.96)
         }
     }
 
@@ -267,7 +259,7 @@ struct StatsView: View {
 
                 if topModels.isEmpty {
                     Text("No model history")
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 11))
                         .foregroundStyle(.tertiary)
                         .padding(.vertical, 8)
                 } else {
@@ -285,7 +277,7 @@ struct StatsView: View {
                             }()
                             let rightLabel: String = {
                                 if tokens > 0 {
-                                    return UsageFormatters.formatTokenCount(tokens, lowercaseUnit: true)
+                                    return UsageFormatters.formatTokenCount(tokens)
                                 }
                                 if let reqs = model.requestCount, reqs > 0 {
                                     return "\(reqs)r"
@@ -299,7 +291,7 @@ struct StatsView: View {
                             VStack(alignment: .leading, spacing: 2.5) {
                                 HStack(alignment: .firstTextBaseline, spacing: 4) {
                                     Text(shortModelName(model.name))
-                                        .font(.system(size: 10.5, weight: .medium))
+                                        .font(.system(size: 11, weight: .medium))
                                         .foregroundStyle(.primary)
                                         .lineLimit(1)
                                         .truncationMode(.tail)
@@ -318,7 +310,7 @@ struct StatsView: View {
                                             .fill(DesignTokens.meterTrackFill(colorScheme: colorScheme, contrast: contrast))
                                         if barFraction > 0.005 {
                                             Capsule(style: .continuous)
-                                                .fill(DesignTokens.neutralMeterFill(colorScheme: colorScheme))
+                                                .fill(.secondary.opacity(0.6)) // data is secondary here; full-ink bars were the heaviest thing on the tab
                                                 .frame(width: min(width, max(4, width * barFraction)))
                                         }
                                     }
@@ -341,7 +333,7 @@ struct StatsView: View {
 
                 if topProjects.isEmpty {
                     Text("No project history")
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 11))
                         .foregroundStyle(.tertiary)
                         .padding(.vertical, 8)
                 } else {
@@ -351,7 +343,7 @@ struct StatsView: View {
                                 ProviderIconBadge(provider: project.provider, size: 13)
 
                                 Text(project.name)
-                                    .font(.system(size: 10.5, weight: .medium))
+                                    .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
@@ -362,7 +354,7 @@ struct StatsView: View {
                                     project.sessions > 0
                                         ? "\(project.sessions) sess"
                                         : (project.tokens > 0
-                                            ? UsageFormatters.formatTokenCount(project.tokens, lowercaseUnit: true)
+                                            ? UsageFormatters.formatTokenCount(project.tokens)
                                             : "0 sess")
                                 )
                                 .font(.system(size: 10, weight: .semibold).monospacedDigit())
@@ -429,7 +421,7 @@ struct StatsView: View {
                     .foregroundStyle(.tertiary)
 
                 Text("No local activity yet")
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.primary)
 
                 Text("Run Claude Code, Codex, or Antigravity sessions and Runway will aggregate your heatmap, models, and projects here.")
@@ -467,9 +459,9 @@ struct StatsView: View {
 
     private func sectionMicroLabel(_ title: String) -> some View {
         Text(title)
-            .font(.system(size: 9.5, weight: .semibold))
+            .font(.system(size: 10, weight: .semibold))
             .tracking(0.5)
-            .foregroundStyle(.tertiary)
+            .foregroundStyle(.secondary)
     }
 
     private func shortModelName(_ name: String) -> String {
@@ -480,7 +472,7 @@ struct StatsView: View {
         let pathPart = project.path.isEmpty ? project.name : project.path
         var details = ["\(project.sessions) sessions"]
         if project.tokens > 0 {
-            details.append("\(UsageFormatters.formatTokenCount(project.tokens, lowercaseUnit: true)) tokens")
+            details.append("\(UsageFormatters.formatTokenCount(project.tokens)) tokens")
         }
         return "\(pathPart) (\(details.joined(separator: " · ")))"
     }

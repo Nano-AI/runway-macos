@@ -135,8 +135,8 @@ public struct URLSessionHTTPClient: HTTPClient {
     }
 }
 
-/// macOS Keychain reader that caches session-level access denials so the user
-/// is never prompted repeatedly after cancelling or denying Keychain access.
+/// macOS Keychain reader (via `/usr/bin/security`) that caches session-level access denials so the
+/// user is never prompted repeatedly after cancelling or denying Keychain access.
 public final class MacKeychainReader: KeychainReading, @unchecked Sendable {
     private let lock = NSLock()
     private var deniedServices: Set<String> = []
@@ -160,31 +160,38 @@ public final class MacKeychainReader: KeychainReading, @unchecked Sendable {
             throw KeychainError.accessDenied(errSecUserCanceled)
         }
 
-        var query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
+        // Read through /usr/bin/security, not SecItemCopyMatching. Claude Code writes its credentials
+        // with the `security` tool, so that binary is already trusted by the item's ACL. Reading directly
+        // made macOS ask for the login password after every rebuild (ad-hoc signature = "new app").
+        var arguments = ["find-generic-password", "-s", service, "-w"]
         if let account, !account.isEmpty {
-            query[kSecAttrAccount as String] = account
+            arguments += ["-a", account]
         }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        process.arguments = arguments
+        let stdout = Pipe()
+        process.standardOutput = stdout
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            throw KeychainError.unexpectedStatus(errSecIO)
+        }
+        var data = stdout.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
 
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-
-        switch status {
-        case errSecSuccess:
-            return item as? Data
-        case errSecItemNotFound:
+        switch process.terminationStatus {
+        case 0:
+            while data.last == UInt8(ascii: "\n") { data.removeLast() }
+            return data
+        case 44: // errSecItemNotFound
             return nil
-        case errSecAuthFailed, errSecUserCanceled, errSecInteractionNotAllowed:
+        default:
             lock.lock()
             deniedServices.insert(service)
             lock.unlock()
-            throw KeychainError.accessDenied(status)
-        default:
-            throw KeychainError.unexpectedStatus(status)
+            throw KeychainError.accessDenied(OSStatus(process.terminationStatus))
         }
     }
 }
@@ -636,7 +643,7 @@ public enum PreviewDataFactory {
                 provider: .antigravity,
                 status: ProviderStatus.classify(usedPercent: primary.usedPercent),
                 source: .liveCLI,
-                planName: "Ultra",
+                planName: nil, // agy exposes no plan/tier
                 accountIdentifier: "dev@antigravity.google",
                 primaryWindow: primary,
                 secondaryWindow: secondary,
@@ -731,7 +738,7 @@ public enum PreviewDataFactory {
                 provider: .codex,
                 status: ProviderStatus.classify(usedPercent: primary.usedPercent),
                 source: .liveAPI,
-                planName: "Pro",
+                planName: "Pro (5x)",
                 accountIdentifier: "dev@openai.com",
                 primaryWindow: primary,
                 secondaryWindow: secondary,
@@ -832,7 +839,7 @@ public enum PreviewDataFactory {
                 provider: .claude,
                 status: ProviderStatus.classify(usedPercent: primary.usedPercent),
                 source: .liveAPI,
-                planName: "Max",
+                planName: "Max (20x)",
                 accountIdentifier: "dev@anthropic.com",
                 primaryWindow: primary,
                 secondaryWindow: secondary,

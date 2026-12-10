@@ -53,6 +53,17 @@ public enum RefreshCadence: Int, CaseIterable, Codable, Sendable, Identifiable {
     }
 }
 
+/// Popover interface size. Applied as a uniform scale so every font, icon and spacing grows together.
+public enum UIScale: Double, CaseIterable, Sendable {
+    case small = 0.9
+    case standard = 1.0
+    case large = 1.15
+    case larger = 1.3
+
+    public var factor: CGFloat { CGFloat(rawValue) }
+    public var label: String { "\(Int((rawValue * 100).rounded()))%" }
+}
+
 public protocol LaunchAtLoginControlling: Sendable {
     var isAvailable: Bool { get }
     var isEnabled: Bool { get }
@@ -104,6 +115,8 @@ public final class AppSettings {
         static let refreshCadence = "agentstatus.refreshCadence"
         static let enabledProviders = "agentstatus.enabledProviders"
         static let cliPathOverrides = "agentstatus.cliPathOverrides"
+        static let launchAtLogin = "agentstatus.launchAtLogin"
+        static let uiScale = "agentstatus.uiScale"
     }
 
     @ObservationIgnored private let userDefaults: UserDefaults
@@ -125,6 +138,12 @@ public final class AppSettings {
     public var refreshCadence: RefreshCadence {
         didSet {
             userDefaults.set(refreshCadence.rawValue, forKey: Keys.refreshCadence)
+        }
+    }
+
+    public var uiScale: UIScale {
+        didSet {
+            userDefaults.set(uiScale.rawValue, forKey: Keys.uiScale)
         }
     }
 
@@ -183,6 +202,8 @@ public final class AppSettings {
             self.refreshCadence = .fiveMinutes
         }
 
+        self.uiScale = UIScale(rawValue: userDefaults.double(forKey: Keys.uiScale)) ?? .standard
+
         if let rawList = userDefaults.stringArray(forKey: Keys.enabledProviders) {
             self.enabledProviders = Set(rawList.compactMap(ProviderID.init(rawValue:)))
         } else {
@@ -205,6 +226,13 @@ public final class AppSettings {
         self.launchAtLoginEnabled = launchAtLoginController.isEnabled
         self.launchAtLoginError = nil
         self.cliPathOverridesMirror.setAll(self.cliPathOverrides)
+
+        // On by default, and re-asserted every launch: rebuilding or moving the (ad-hoc signed)
+        // bundle silently invalidates the previous login-item registration.
+        let wantsLaunchAtLogin = userDefaults.object(forKey: Keys.launchAtLogin) as? Bool ?? true
+        if launchAtLoginAvailable, wantsLaunchAtLogin, !launchAtLoginEnabled {
+            setLaunchAtLogin(true)
+        }
     }
 
     public var orderedEnabledProviders: [ProviderID] {
@@ -249,6 +277,7 @@ public final class AppSettings {
             launchAtLoginError = "Launch at Login requires running the bundled Runway.app."
             return
         }
+        userDefaults.set(enabled, forKey: Keys.launchAtLogin)
         do {
             try launchAtLoginController.setEnabled(enabled)
             launchAtLoginEnabled = launchAtLoginController.isEnabled

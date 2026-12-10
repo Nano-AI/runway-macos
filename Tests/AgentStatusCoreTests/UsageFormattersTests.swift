@@ -53,9 +53,7 @@ struct UsageFormattersTests {
         #expect(UsageFormatters.formatTokenCount(1_400_000) == "1.4M")
         #expect(UsageFormatters.formatTokenCount(2_500_000_000) == "2.5B")
         #expect(UsageFormatters.formatTokenCount(78_500_000_000) == "78.5B")
-        #expect(UsageFormatters.formatTokenCount(78_500_000_000, lowercaseUnit: true) == "78.5b")
-        #expect(UsageFormatters.formatTokenCount(1_400_000, lowercaseUnit: true) == "1.4m")
-        #expect(UsageFormatters.formatTokenCount(1_500, lowercaseUnit: true) == "1.5k")
+        #expect(UsageFormatters.formatTokenCount(1_500) == "1.5K")
     }
 
     @Test("Session duration and peak hour formatting match Claude Code /stats style")

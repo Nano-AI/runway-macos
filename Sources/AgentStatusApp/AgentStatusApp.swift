@@ -30,44 +30,110 @@ enum AgentStatusEntryPoint {
 struct AgentStatusApp: App {
     @NSApplicationDelegateAdaptor(AppLifecycleDelegate.self) private var appDelegate
 
-    @State private var settings: AppSettings
-    @State private var store: UsageStore
-
-    init() {
-        let loginController = SMAppServiceLaunchAtLoginController()
-        let appSettings = AppSettings(launchAtLoginController: loginController)
-        let usageStore = UsageStore(settings: appSettings)
-        _settings = State(initialValue: appSettings)
-        _store = State(initialValue: usageStore)
-
-        // Start live polling immediately so the menu bar gauge updates before first click.
-        usageStore.startAutoRefresh()
-        Task { @MainActor in
-            await usageStore.refreshAll()
-        }
-    }
-
+    // The menu bar item and popover live in `StatusItemController` (AppKit), not a `MenuBarExtra`
+    // scene. SwiftUI needs at least one scene, so this one is empty.
     var body: some Scene {
-        MenuBarExtra {
-            PopoverRootView(store: store, settings: settings)
-        } label: {
-            MenuBarLabelView(
-                snapshots: store.orderedSnapshots,
-                displayMode: settings.menuBarDisplayMode,
-                percentageMode: settings.percentageDisplayMode,
-                overallHealth: store.overallHealth
-            )
-        }
-        .menuBarExtraStyle(.window)
+        Settings { EmptyView() }
     }
 }
 
-// MARK: - App Lifecycle Delegate (Defensive Accessory Policy for swift run & .app)
+// MARK: - App Lifecycle Delegate (Accessory Policy, Single Instance, Status Item)
 
 @MainActor
 final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
+    private var statusItemController: StatusItemController?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // One menu bar icon only: a login launch plus a manual `open` (or a second copy in
+        // /Applications vs dist/) would otherwise run two instances side by side.
+        // Give an instance that's already quitting (e.g. `pkill -x Runway; open ...`) up to 1.5s to
+        // exit first; deciding instantly made the new launch quit itself (open error -600).
+        let me = NSRunningApplication.current
+        let bundleID = Bundle.main.bundleIdentifier ?? ""
+        func otherInstanceRunning() -> Bool {
+            NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+                .contains { $0 != me && !$0.isTerminated }
+        }
+        let deadline = Date().addingTimeInterval(1.5)
+        while otherInstanceRunning() && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+        if otherInstanceRunning() {
+            NSApp.terminate(nil)
+            return
+        }
         NSApp.setActivationPolicy(.accessory)
+
+        let settings = AppSettings(launchAtLoginController: SMAppServiceLaunchAtLoginController())
+        let store = UsageStore(settings: settings)
+        statusItemController = StatusItemController(store: store, settings: settings)
+
+        // Start live polling immediately so the menu bar gauge updates before first click.
+        store.startAutoRefresh()
+        Task { await store.refreshAll() }
+    }
+}
+
+// MARK: - Status Item + NSPopover
+
+/// Menu bar item with a native `NSPopover`. `MenuBarExtra(.window)` used a panel that tiling
+/// window managers (AeroSpace) treat as a regular window and pin to one workspace, so it only
+/// appeared on that workspace. Popovers are transient and left alone; they also animate their
+/// own size changes when cards expand.
+@MainActor
+final class StatusItemController: NSObject {
+    private let store: UsageStore
+    private let settings: AppSettings
+    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private let popover = NSPopover()
+
+    init(store: UsageStore, settings: AppSettings) {
+        self.store = store
+        self.settings = settings
+        super.init()
+
+        let hosting = NSHostingController(rootView: PopoverRootView(store: store, settings: settings))
+        hosting.sizingOptions = .preferredContentSize
+        popover.contentViewController = hosting
+        popover.behavior = .transient
+        popover.animates = true
+
+        statusItem.button?.target = self
+        statusItem.button?.action = #selector(togglePopover)
+        updateLabel()
+    }
+
+    @objc private func togglePopover() {
+        guard let button = statusItem.button else { return }
+        if popover.isShown {
+            popover.performClose(nil)
+        } else {
+            NSApp.activate()
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            popover.contentViewController?.view.window?.makeKey()
+        }
+    }
+
+    /// Redraws the menu bar image whenever anything it reads changes (Observation re-arms each pass).
+    private func updateLabel() {
+        let image = withObservationTracking {
+            let snapshots = store.orderedSnapshots
+            let mode = settings.percentageDisplayMode
+            statusItem.button?.setAccessibilityLabel(
+                UsageFormatters.accessibilityMenuBarSummary(snapshots: snapshots, mode: mode)
+            )
+            switch settings.menuBarDisplayMode {
+            case .iconAndBars:
+                return MenuBarGaugeRenderer.renderThreeBarGauge(snapshots: snapshots, mode: mode)
+            case .compactPercentages:
+                return MenuBarGaugeRenderer.renderCompactLogoStrip(snapshots: snapshots, mode: mode)
+            case .iconOnly:
+                return MenuBarGaugeRenderer.renderMinimalGlyph()
+            }
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.updateLabel() }
+        }
+        statusItem.button?.image = image
     }
 }
 
@@ -87,9 +153,18 @@ struct SMAppServiceLaunchAtLoginController: LaunchAtLoginControlling {
         guard isAvailable else { return }
         if enabled {
             try SMAppService.mainApp.register()
+            if SMAppService.mainApp.status == .requiresApproval {
+                throw LaunchAtLoginApprovalNeeded()
+            }
         } else {
             try SMAppService.mainApp.unregister()
         }
+    }
+}
+
+struct LaunchAtLoginApprovalNeeded: LocalizedError {
+    var errorDescription: String? {
+        "Allow Runway in System Settings › General › Login Items."
     }
 }
 

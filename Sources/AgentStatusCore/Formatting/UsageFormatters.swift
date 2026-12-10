@@ -84,18 +84,18 @@ public enum UsageFormatters {
         return "\(Int(delta / 86_400))d ago"
     }
 
-    public static func formatTokenCount(_ count: Int, lowercaseUnit: Bool = false) -> String {
+    public static func formatTokenCount(_ count: Int) -> String {
         let safe = max(0, count)
         if safe < 1_000 {
             return "\(safe)"
         }
         if safe < 1_000_000 {
-            return formatScaled(Double(safe) / 1_000.0, suffix: lowercaseUnit ? "k" : "K")
+            return formatScaled(Double(safe) / 1_000.0, suffix: "K")
         }
         if safe < 1_000_000_000 {
-            return formatScaled(Double(safe) / 1_000_000.0, suffix: lowercaseUnit ? "m" : "M")
+            return formatScaled(Double(safe) / 1_000_000.0, suffix: "M")
         }
-        return formatScaled(Double(safe) / 1_000_000_000.0, suffix: lowercaseUnit ? "b" : "B")
+        return formatScaled(Double(safe) / 1_000_000_000.0, suffix: "B")
     }
 
     public static func formatSessionDuration(_ seconds: TimeInterval) -> String {
@@ -197,7 +197,7 @@ public enum UsageFormatters {
         if let favorite = stats.favoriteModel {
             lines.append("Favorite model: \(favorite.name)")
         }
-        lines.append("Total tokens: \(formatTokenCount(stats.totalTokens, lowercaseUnit: true)) (in \(formatTokenCount(stats.inputTokens, lowercaseUnit: true)) · out \(formatTokenCount(stats.outputTokens, lowercaseUnit: true)) · cache read \(formatTokenCount(stats.cacheReadTokens, lowercaseUnit: true)) · cache write \(formatTokenCount(stats.cacheWriteTokens, lowercaseUnit: true)))")
+        lines.append("Total tokens: \(formatTokenCount(stats.totalTokens)) (in \(formatTokenCount(stats.inputTokens)) · out \(formatTokenCount(stats.outputTokens)) · cache read \(formatTokenCount(stats.cacheReadTokens)) · cache write \(formatTokenCount(stats.cacheWriteTokens)))")
         if stats.estimatedAPICostUSD > 0 {
             lines.append("Est. API value: \(formatUSD(stats.estimatedAPICostUSD))")
         }
@@ -213,7 +213,7 @@ public enum UsageFormatters {
         if !stats.mostUsedModels.isEmpty {
             let topModels = stats.mostUsedModels.prefix(3).map { model -> String in
                 if let tokens = model.totalTokens {
-                    return "\(model.name) (\(formatTokenCount(tokens, lowercaseUnit: true)))"
+                    return "\(model.name) (\(formatTokenCount(tokens)))"
                 }
                 return model.name
             }.joined(separator: ", ")
@@ -221,7 +221,7 @@ public enum UsageFormatters {
         }
         if !stats.mostEditedProjects.isEmpty {
             let topProjects = stats.mostEditedProjects.prefix(3).map { project in
-                "\(project.name) (\(formatTokenCount(project.tokens, lowercaseUnit: true)))"
+                "\(project.name) (\(formatTokenCount(project.tokens)))"
             }.joined(separator: ", ")
             lines.append("Top projects: \(topProjects)")
         }

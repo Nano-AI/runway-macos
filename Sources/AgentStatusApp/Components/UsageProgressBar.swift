@@ -59,25 +59,27 @@ struct UsageProgressBar: View {
 
         GeometryReader { proxy in
             let totalWidth = max(0, proxy.size.width)
-            let rawFill = totalWidth * displayedFraction
-            let fillWidth: CGFloat = displayedFraction > 0.001
-                ? min(totalWidth, max(height, rawFill))
-                : 0
+            // True width, clipped to the track: 1% is a sliver, not a circle that reads as a slider thumb.
+            let fillWidth: CGFloat = displayedFraction > 0.001 ? min(totalWidth, totalWidth * displayedFraction) : 0
 
             ZStack(alignment: .leading) {
-                Capsule(style: .continuous)
-                    .fill(DesignTokens.meterTrackFill(colorScheme: colorScheme, contrast: contrast))
-                    .frame(height: height)
-
-                if fillWidth > 0 {
+                ZStack(alignment: .leading) {
                     Capsule(style: .continuous)
-                        .fill(fillColor.opacity(dimmed ? 0.58 : 1.0))
-                        .frame(width: fillWidth, height: height)
-                        .animation(
-                            DesignTokens.animation(DesignTokens.meterSpring, reduceMotion: reduceMotion),
-                            value: displayedFraction
-                        )
+                        .fill(DesignTokens.meterTrackFill(colorScheme: colorScheme, contrast: contrast))
+
+                    if fillWidth > 0 {
+                        Capsule(style: .continuous)
+                            .fill(fillColor.opacity(dimmed ? 0.58 : 1.0))
+                            .frame(width: max(height, fillWidth))
+                            .offset(x: min(0, fillWidth - height))
+                            .animation(
+                                DesignTokens.animation(DesignTokens.meterSpring, reduceMotion: reduceMotion),
+                                value: displayedFraction
+                            )
+                    }
                 }
+                .frame(height: height)
+                .clipShape(Capsule(style: .continuous))
 
                 if let markerRatio = resolvedPaceMarkerFraction, totalWidth > 6 {
                     let markerX = min(totalWidth - 1.5, max(1.5, totalWidth * markerRatio))

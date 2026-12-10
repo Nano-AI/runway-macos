@@ -59,12 +59,15 @@ struct ClaudeStatsPanelContent: View {
 
             metricsBlock
 
-            tokenBreakdownLine
+            // In-app the hero card already shows In/Out/Cache; the full split is kept for the export.
+            if isShareCard {
+                tokenBreakdownLine
+            }
 
             if !stats.funFact.isEmpty {
                 Text(stats.funFact)
-                    .font(.system(size: isShareCard ? 12.0 : 10.5, weight: .regular, design: .monospaced))
-                    .foregroundStyle(coral)
+                    .font(.system(size: isShareCard ? 12.0 : 10.5, weight: .regular, design: isShareCard ? .monospaced : .default))
+                    .foregroundStyle(isShareCard ? coral : mutedInk)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, isShareCard ? 2 : 0)
             }
@@ -130,7 +133,7 @@ struct ClaudeStatsPanelContent: View {
                 HStack(spacing: colGap) {
                     ForEach(0..<weeks.count, id: \.self) { weekIndex in
                         Text(monthHeaders[weekIndex] ?? "")
-                            .font(.system(size: isShareCard ? 10.5 : 9, weight: .regular, design: .monospaced))
+                            .font(.system(size: isShareCard ? 10.5 : 9, weight: .regular, design: isShareCard ? .monospaced : .default))
                             .foregroundStyle(isShareCard ? Color(white: 0.84) : .secondary)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
@@ -143,7 +146,7 @@ struct ClaudeStatsPanelContent: View {
                 VStack(alignment: .leading, spacing: rowGap) {
                     ForEach(0..<7, id: \.self) { row in
                         Text(weekdayLabel(forRow: row))
-                            .font(.system(size: isShareCard ? 10.5 : 8.5, weight: .regular, design: .monospaced))
+                            .font(.system(size: isShareCard ? 10.5 : 8.5, weight: .regular, design: isShareCard ? .monospaced : .default))
                             .foregroundStyle(isShareCard ? Color(white: 0.84) : .secondary)
                             .frame(width: weekdayWidth, height: cellHeight, alignment: .leading)
                     }
@@ -182,7 +185,7 @@ struct ClaudeStatsPanelContent: View {
                     Spacer()
                     Text(Self.shortDateFormatter.string(from: last))
                 }
-                .font(.system(size: isShareCard ? 10.5 : 9, design: .monospaced))
+                .font(.system(size: isShareCard ? 10.5 : 9, design: isShareCard ? .monospaced : .default))
                 .foregroundStyle(mutedInk)
             }
 
@@ -211,7 +214,7 @@ struct ClaudeStatsPanelContent: View {
             ForEach(cells) { cell in
                 VStack(spacing: 4) {
                     Text(Self.shortWeekdayFormatter.string(from: cell.date))
-                        .font(.system(size: isShareCard ? 10.5 : 9, design: .monospaced))
+                        .font(.system(size: isShareCard ? 10.5 : 9, design: isShareCard ? .monospaced : .default))
                         .foregroundStyle(mutedInk)
 
                     ZStack {
@@ -221,10 +224,10 @@ struct ClaudeStatsPanelContent: View {
                                 .overlay {
                                     Text(
                                         cell.totalTokens > 0
-                                            ? UsageFormatters.formatTokenCount(cell.totalTokens, lowercaseUnit: true)
+                                            ? UsageFormatters.formatTokenCount(cell.totalTokens)
                                             : "\(cell.totalSessions)"
                                     )
-                                    .font(.system(size: isShareCard ? 10 : 8.5, weight: .semibold, design: .monospaced))
+                                    .font(.system(size: isShareCard ? 10 : 8.5, weight: .semibold, design: isShareCard ? .monospaced : .default))
                                     .foregroundStyle(cell.intensityLevel >= 3 ? Color.white : primaryInk)
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.75)
@@ -270,7 +273,7 @@ struct ClaudeStatsPanelContent: View {
         HStack(spacing: 6) {
             HStack(spacing: isShareCard ? 6 : 4.5) {
                 Text("Less")
-                    .font(.system(size: isShareCard ? 11 : 9.5, design: .monospaced))
+                    .font(.system(size: isShareCard ? 11 : 9.5, design: isShareCard ? .monospaced : .default))
                     .foregroundStyle(isShareCard ? Color(white: 0.82) : .secondary)
 
                 HStack(spacing: isShareCard ? 5 : 3.5) {
@@ -282,7 +285,7 @@ struct ClaudeStatsPanelContent: View {
                 }
 
                 Text("More")
-                    .font(.system(size: isShareCard ? 11 : 9.5, design: .monospaced))
+                    .font(.system(size: isShareCard ? 11 : 9.5, design: isShareCard ? .monospaced : .default))
                     .foregroundStyle(isShareCard ? Color(white: 0.82) : .secondary)
             }
             .padding(.leading, (stats.timeRange == .oneEightyDays || stats.timeRange == .allTime) ? (isShareCard ? 38 : 30) : 0)
@@ -329,7 +332,7 @@ struct ClaudeStatsPanelContent: View {
                 metricRow(
                     label: "Avg / active:",
                     value: stats.averageTokensPerActiveDay > 0
-                        ? UsageFormatters.formatTokenCount(stats.averageTokensPerActiveDay, lowercaseUnit: true)
+                        ? UsageFormatters.formatTokenCount(stats.averageTokensPerActiveDay)
                         : "–",
                     labelWidth: labelColumnWidthLeft
                 )
@@ -345,13 +348,13 @@ struct ClaudeStatsPanelContent: View {
     private func metricRow(label: String, value: String, labelWidth: CGFloat) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 4) {
             Text(label)
-                .font(.system(size: metricFontSize, weight: .regular, design: .monospaced))
+                .font(.system(size: metricFontSize, weight: .regular, design: isShareCard ? .monospaced : .default))
                 .foregroundStyle(primaryInk)
                 .frame(width: labelWidth, alignment: .leading)
                 .lineLimit(1)
 
             Text(value)
-                .font(.system(size: metricFontSize, weight: .medium, design: .monospaced))
+                .font(.system(size: metricFontSize, weight: .medium, design: isShareCard ? .monospaced : .default))
                 .foregroundStyle(coral)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
@@ -363,13 +366,13 @@ struct ClaudeStatsPanelContent: View {
     // MARK: - 4-Part Token Breakdown Line
 
     private var tokenBreakdownLine: some View {
-        let inputStr = UsageFormatters.formatTokenCount(stats.inputTokens, lowercaseUnit: true)
-        let outputStr = UsageFormatters.formatTokenCount(stats.outputTokens, lowercaseUnit: true)
-        let cacheReadStr = UsageFormatters.formatTokenCount(stats.cacheReadTokens, lowercaseUnit: true)
-        let cacheWriteStr = UsageFormatters.formatTokenCount(stats.cacheWriteTokens, lowercaseUnit: true)
+        let inputStr = UsageFormatters.formatTokenCount(stats.inputTokens)
+        let outputStr = UsageFormatters.formatTokenCount(stats.outputTokens)
+        let cacheReadStr = UsageFormatters.formatTokenCount(stats.cacheReadTokens)
+        let cacheWriteStr = UsageFormatters.formatTokenCount(stats.cacheWriteTokens)
 
         return Text("Input \(inputStr) · Output \(outputStr) · Cache read \(cacheReadStr) · Cache write \(cacheWriteStr)")
-            .font(.system(size: isShareCard ? 11.0 : 9.5, weight: .regular, design: .monospaced))
+            .font(.system(size: isShareCard ? 11.0 : 9.5, weight: .regular, design: isShareCard ? .monospaced : .default))
             .foregroundStyle(mutedInk)
             .lineLimit(1)
             .minimumScaleFactor(0.82)
@@ -380,7 +383,7 @@ struct ClaudeStatsPanelContent: View {
     private var cardFooter: some View {
         HStack(spacing: 8) {
             Text(stats.timeRange.footerDescription)
-                .font(.system(size: isShareCard ? 11.0 : 9.5, weight: .regular, design: .monospaced))
+                .font(.system(size: isShareCard ? 11.0 : 9.5, weight: .regular, design: isShareCard ? .monospaced : .default))
                 .foregroundStyle(mutedInk)
                 .lineLimit(1)
 
@@ -391,7 +394,7 @@ struct ClaudeStatsPanelContent: View {
                     ProviderIconBadge(provider: provider, size: isShareCard ? 14 : 12)
                 }
                 Text("Runway · /stats")
-                    .font(.system(size: isShareCard ? 11.0 : 9.5, weight: .regular, design: .monospaced))
+                    .font(.system(size: isShareCard ? 11.0 : 9.5, weight: .regular, design: isShareCard ? .monospaced : .default))
                     .foregroundStyle(mutedInk)
                     .lineLimit(1)
             }
@@ -473,7 +476,7 @@ struct ClaudeStatsPanelContent: View {
         }
         var parts: [String] = [cell.id]
         if cell.totalTokens > 0 {
-            parts.append("\(UsageFormatters.formatTokenCount(cell.totalTokens, lowercaseUnit: true)) tokens")
+            parts.append("\(UsageFormatters.formatTokenCount(cell.totalTokens)) tokens")
         }
         if cell.totalSessions > 0 {
             parts.append("\(cell.totalSessions) sessions")
@@ -572,7 +575,7 @@ private struct TokensBurnedHeroCard: View {
 
                         if stats.estimatedAPICostUSD > 0 {
                             Text("\(UsageFormatters.formatUSD(stats.estimatedAPICostUSD)) API")
-                                .font(.system(size: isShareCard ? 9.5 : 8.5, weight: .semibold, design: .monospaced))
+                                .font(.system(size: isShareCard ? 9.5 : 8.5, weight: .semibold, design: isShareCard ? .monospaced : .default))
                                 .foregroundStyle(coral)
                                 .padding(.horizontal, 5.5)
                                 .padding(.vertical, 1.5)
@@ -590,15 +593,15 @@ private struct TokensBurnedHeroCard: View {
                     }
 
                     Text(stats.totalTokens > 0
-                        ? UsageFormatters.formatTokenCount(stats.totalTokens, lowercaseUnit: true)
+                        ? UsageFormatters.formatTokenCount(stats.totalTokens)
                         : "0")
-                        .font(.system(size: isShareCard ? 23 : 19, weight: .bold, design: .monospaced))
+                        .font(.system(size: isShareCard ? 23 : 19, weight: .bold, design: isShareCard ? .monospaced : .default))
                         .foregroundStyle(isDark ? Color(white: 0.96) : .primary)
                         .contentTransition(.numericText())
                         .lineLimit(1)
 
-                    Text("In \(UsageFormatters.formatTokenCount(stats.inputTokens, lowercaseUnit: true)) · Out \(UsageFormatters.formatTokenCount(stats.outputTokens, lowercaseUnit: true)) · Cache \(UsageFormatters.formatTokenCount(totalCache, lowercaseUnit: true))")
-                        .font(.system(size: isShareCard ? 9.5 : 8.5, weight: .regular, design: .monospaced))
+                    Text("In \(UsageFormatters.formatTokenCount(stats.inputTokens)) · Out \(UsageFormatters.formatTokenCount(stats.outputTokens)) · Cache \(UsageFormatters.formatTokenCount(totalCache))")
+                        .font(.system(size: isShareCard ? 9.5 : 8.5, weight: .regular, design: isShareCard ? .monospaced : .default))
                         .foregroundStyle(isDark ? Color(white: 0.66) : .secondary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.76)
@@ -776,17 +779,17 @@ private struct CodingStreakHeroCard: View {
 
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
                         Text("\(stats.currentStreakDays)")
-                            .font(.system(size: isShareCard ? 23 : 19, weight: .bold, design: .monospaced))
+                            .font(.system(size: isShareCard ? 23 : 19, weight: .bold, design: isShareCard ? .monospaced : .default))
                             .foregroundStyle(isDark ? Color(white: 0.96) : .primary)
                             .contentTransition(.numericText())
                         Text(stats.currentStreakDays == 1 ? "day" : "days")
-                            .font(.system(size: isShareCard ? 12.5 : 11, weight: .medium, design: .monospaced))
+                            .font(.system(size: isShareCard ? 12.5 : 11, weight: .medium, design: isShareCard ? .monospaced : .default))
                             .foregroundStyle(coral)
                     }
                     .lineLimit(1)
 
                     Text("Best \(stats.longestStreakDays)d · \(stats.activeDays)/\(stats.totalWindowDays) active")
-                        .font(.system(size: isShareCard ? 9.5 : 8.5, weight: .regular, design: .monospaced))
+                        .font(.system(size: isShareCard ? 9.5 : 8.5, weight: .regular, design: isShareCard ? .monospaced : .default))
                         .foregroundStyle(isDark ? Color(white: 0.66) : .secondary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.78)
@@ -923,9 +926,27 @@ enum StatsShareCardExporter {
         let view = StatsShareCardView(stats: stats, activeProviders: activeProviders)
             .padding(10)
             .background(Color.clear)
+        return ImageExporter.renderPNG(view, appearance: .darkAqua)
+    }
 
-        let hostingView = NSHostingView(rootView: view)
-        let appearance = NSAppearance(named: .darkAqua)
+    @discardableResult
+    static func copyToClipboard(
+        stats: AggregatedUsageStats,
+        activeProviders: [ProviderID]
+    ) -> Bool {
+        ImageExporter.copy(
+            png: renderPNG(stats: stats, activeProviders: activeProviders),
+            textFallback: UsageFormatters.statsClipboardTextSummary(stats)
+        )
+    }
+}
+
+/// Offscreen `@2x` PNG rendering of any SwiftUI view, and image+text clipboard writes.
+@MainActor
+enum ImageExporter {
+    static func renderPNG(_ view: some View, appearance appearanceName: NSAppearance.Name) -> Data? {
+        let hostingView = NSHostingView(rootView: view.environment(\.isSnapshotRendering, true))
+        let appearance = NSAppearance(named: appearanceName)
         hostingView.appearance = appearance
 
         let fittingSize = hostingView.fittingSize
@@ -947,12 +968,10 @@ enum StatsShareCardExporter {
         hostingView.layoutSubtreeIfNeeded()
 
         let scale = 2
-        let pixelWidth = Int(width) * scale
-        let pixelHeight = Int(height) * scale
         guard let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil,
-            pixelsWide: pixelWidth,
-            pixelsHigh: pixelHeight,
+            pixelsWide: Int(width) * scale,
+            pixelsHigh: Int(height) * scale,
             bitsPerSample: 8,
             samplesPerPixel: 4,
             hasAlpha: true,
@@ -968,23 +987,18 @@ enum StatsShareCardExporter {
         return rep.representation(using: .png, properties: [:])
     }
 
+    /// Writes the image (PNG + TIFF) with a plain-text fallback for apps that can't paste images.
     @discardableResult
-    static func copyToClipboard(
-        stats: AggregatedUsageStats,
-        activeProviders: [ProviderID]
-    ) -> Bool {
-        let textFallback = UsageFormatters.statsClipboardTextSummary(stats)
+    static func copy(png: Data?, textFallback: String) -> Bool {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-
-        guard let pngData = renderPNG(stats: stats, activeProviders: activeProviders) else {
+        guard let png else {
             pasteboard.setString(textFallback, forType: .string)
             return false
         }
-
         let item = NSPasteboardItem()
-        item.setData(pngData, forType: .png)
-        if let nsImage = NSImage(data: pngData), let tiff = nsImage.tiffRepresentation {
+        item.setData(png, forType: .png)
+        if let tiff = NSImage(data: png)?.tiffRepresentation {
             item.setData(tiff, forType: .tiff)
         }
         item.setString(textFallback, forType: .string)

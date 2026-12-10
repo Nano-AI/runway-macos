@@ -31,6 +31,18 @@ private final class ScriptedProvider: UsageProvider, @unchecked Sendable {
     }
 }
 
+/// Blocks until `release()` so a test can observe the store mid-refresh.
+private final class GatedProvider: UsageProvider, @unchecked Sendable {
+    let id: ProviderID
+    private let gate = AsyncStream<Void>.makeStream()
+    init(id: ProviderID) { self.id = id }
+    func release() { gate.continuation.yield(); gate.continuation.finish() }
+    func fetchSnapshot(now: Date) async -> ProviderUsageSnapshot {
+        for await _ in gate.stream { break }
+        return ProviderUsageSnapshot(provider: id, status: .healthy, source: .liveCLI, fetchedAt: now)
+    }
+}
+
 private final class ScriptedActiveAgentMonitor: ActiveAgentMonitoring, @unchecked Sendable {
     private let lock = NSLock()
     private var snapshot: ActiveAgentSnapshot
@@ -463,6 +475,73 @@ struct UsageStoreTests {
         nonBundled.setLaunchAtLogin(true)
         #expect(nonBundled.launchAtLoginEnabled == false)
         #expect(nonBundled.launchAtLoginError?.contains("Runway.app") == true)
+    }
+
+    @Test("refreshAll shows each provider as soon as it answers, without waiting for the slowest")
+    @MainActor
+    func refreshAllPublishesProgressively() async throws {
+        let settings = AppSettings(userDefaults: makeIsolatedDefaults())
+        let slow = GatedProvider(id: .antigravity)
+        let fast = ScriptedProvider(id: .claude, responses: [{ now in
+            ProviderUsageSnapshot(provider: .claude, status: .healthy, source: .liveAPI, fetchedAt: now)
+        }])
+        let store = UsageStore(
+            settings: settings,
+            providers: [slow, fast],
+            activeAgentMonitor: ScriptedActiveAgentMonitor(snapshot: ActiveAgentSnapshot(perProvider: [:], totalRunning: 0, sampledAt: Date(), details: [:]))
+        )
+
+        let refresh = Task { await store.refreshAll() }
+        for _ in 0..<200 where store.snapshot(for: .claude).source != .liveAPI {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        #expect(store.snapshot(for: .claude).source == .liveAPI)       // fast one is in
+        #expect(store.refreshingProviders.contains(.antigravity))       // slow one still pending
+        #expect(!store.refreshingProviders.contains(.claude))
+
+        slow.release()
+        await refresh.value
+        #expect(store.snapshot(for: .antigravity).source == .liveCLI)
+        #expect(store.refreshingProviders.isEmpty)
+    }
+
+    @Test("Interface size defaults to 100% and persists")
+    @MainActor
+    func uiScalePersists() {
+        let defaults = makeIsolatedDefaults()
+        let settings = AppSettings(userDefaults: defaults)
+        #expect(settings.uiScale == .standard)
+        settings.uiScale = .large
+        #expect(AppSettings(userDefaults: defaults).uiScale == .large)
+        #expect(UIScale.large.label == "115%")
+    }
+
+    @Test("Launch at Login defaults on, re-registers a dropped registration, and respects opt-out")
+    @MainActor
+    func launchAtLoginReconcilesOnStartup() {
+        // Fresh install: registers itself.
+        let defaults = makeIsolatedDefaults()
+        let controller = FakeLaunchAtLoginController(isAvailable: true, isEnabled: false)
+        let settings = AppSettings(userDefaults: defaults, launchAtLoginController: controller)
+        #expect(controller.isEnabled)
+        #expect(settings.launchAtLoginEnabled)
+
+        // Rebuilt bundle lost its registration: next launch restores it.
+        let rebuilt = FakeLaunchAtLoginController(isAvailable: true, isEnabled: false)
+        _ = AppSettings(userDefaults: defaults, launchAtLoginController: rebuilt)
+        #expect(rebuilt.isEnabled)
+
+        // User turned it off: stays off.
+        AppSettings(userDefaults: defaults, launchAtLoginController: rebuilt).setLaunchAtLogin(false)
+        let afterOptOut = FakeLaunchAtLoginController(isAvailable: true, isEnabled: false)
+        _ = AppSettings(userDefaults: defaults, launchAtLoginController: afterOptOut)
+        #expect(!afterOptOut.isEnabled)
+    }
+
+    @Test("MacKeychainReader returns nil for a missing item via /usr/bin/security")
+    func keychainReaderMissingItem() throws {
+        let reader = MacKeychainReader()
+        #expect(try reader.readGenericPassword(service: "runway-test-missing-\(UUID().uuidString)", account: nil) == nil)
     }
 
     @Test("currentCLIPathOverride is thread-safe from nonisolated contexts and tracks updates")
