@@ -20,6 +20,8 @@ struct PopoverRootView: View {
     let store: UsageStore
     @Bindable var settings: AppSettings
     let fixedNow: Date?
+    /// Closes the popover (Esc outside Settings). Nil in previews.
+    let onClose: (() -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -38,11 +40,13 @@ struct PopoverRootView: View {
         initialTab: PopoverTab = .usage,
         initialExpandedProviders: Set<ProviderID> = [],
         initialShowSettings: Bool = false,
-        fixedNow: Date? = nil
+        fixedNow: Date? = nil,
+        onClose: (() -> Void)? = nil
     ) {
         self.store = store
         self.settings = settings
         self.fixedNow = fixedNow
+        self.onClose = onClose
         _selectedTab = State(initialValue: initialTab)
         _expandedProviders = State(initialValue: initialExpandedProviders)
         _showSettings = State(initialValue: initialShowSettings)
@@ -67,7 +71,9 @@ struct PopoverRootView: View {
                 toggleSettings(false)
                 return .handled
             }
-            return .ignored
+            guard let onClose else { return .ignored }
+            onClose()
+            return .handled
         }
         .onDisappear {
             copyAllTask?.cancel()

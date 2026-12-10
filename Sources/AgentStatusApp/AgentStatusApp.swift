@@ -81,22 +81,31 @@ final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
 /// appeared on that workspace. Popovers are transient and left alone; they also animate their
 /// own size changes when cards expand.
 @MainActor
-final class StatusItemController: NSObject {
+final class StatusItemController: NSObject, NSPopoverDelegate {
     private let store: UsageStore
     private let settings: AppSettings
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let popover = NSPopover()
+    private var outsideClickMonitor: Any?
 
     init(store: UsageStore, settings: AppSettings) {
         self.store = store
         self.settings = settings
         super.init()
 
-        let hosting = NSHostingController(rootView: PopoverRootView(store: store, settings: settings))
+        let hosting = NSHostingController(rootView: PopoverRootView(
+            store: store,
+            settings: settings,
+            onClose: { [weak self] in self?.popover.performClose(nil) }
+        ))
         hosting.sizingOptions = .preferredContentSize
         popover.contentViewController = hosting
-        popover.behavior = .transient
+        // Not `.transient`: that closes whenever Runway stops being the active app, which tiling
+        // window managers (AeroSpace) trigger by moving focus on their own, so the popover kept
+        // vanishing. Instead it closes on a real click outside, the icon, or Esc.
+        popover.behavior = .applicationDefined
         popover.animates = true
+        popover.delegate = self
 
         statusItem.button?.target = self
         statusItem.button?.action = #selector(togglePopover)
@@ -111,6 +120,21 @@ final class StatusItemController: NSObject {
             NSApp.activate()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
+            // Global monitors only see clicks in *other* apps/areas, i.e. outside Runway.
+            outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
+                matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.popover.performClose(nil) }
+            }
+        }
+    }
+
+    nonisolated func popoverDidClose(_ notification: Notification) {
+        MainActor.assumeIsolated {
+            if let monitor = outsideClickMonitor {
+                NSEvent.removeMonitor(monitor)
+                outsideClickMonitor = nil
+            }
         }
     }
 

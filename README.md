@@ -232,7 +232,7 @@ When launched as a GUI `.app` bundle (where macOS LaunchServices supplies a mini
   - Runway reads `Claude Code-credentials` through `/usr/bin/security`, the same tool Claude Code uses to store it, so the item's access list already trusts it and no prompt appears, even after rebuilding Runway.
   - The token is cached in memory until it expires. If access is ever denied, Runway remembers that for the session (no prompt loops) and falls back to `~/.claude/.credentials.json` and local Claude logs.
 - **Popover only opens on one workspace (AeroSpace / tiling WMs)**: Fixed by using a standard `NSPopover`; update to the latest build.
-- **`open` fails with error -600 right after `pkill -x Runway`**: The old instance was still exiting. Runway now waits briefly for it; if you see this on an older build, just run `open` again.
+- **`open` fails with error -600 right after `pkill -x Runway`**: macOS still lists the old instance while it exits, so `open` tries to activate it instead of launching a new one. Run `open` again, or wait for it to exit first: `pkill -x Runway; while pgrep -qx Runway; do sleep 0.1; done; open /Applications/Runway.app`.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
